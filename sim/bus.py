@@ -878,14 +878,14 @@ class MemoryBus:
         """
         Чтение с аппаратным рукопожатием (Handshake) и ожиданием ножки готовности:
           1. Процессор выставляет адрес и поднимает ножку RD=1.
-          2. Устройство принимает запрос; если у него есть latency > 0, сбрасывает RF=0.
+          2. Устройство принимает запрос; если у него есть latency > 0 (или промах кэша), сбрасывает RF=0.
           3. Шина тикает (bus.tick()), симулируя такты ожидания (Wait States).
           4. Когда память отсчитала задержку, она поднимает ножку RF=1.
           5. Процессор считывает байт данных и сбрасывает ножку RD=0.
         Возвращает: (значение_байта, количество_тактов_ожидания)
         """
         addr &= self.mask
-        self.pins.RD.set(1)
+        self._addressbus = addr
 
         target_dev = None
         for dev in self._devices_list:
@@ -896,6 +896,8 @@ class MemoryBus:
         ready_pin_name = getattr(target_dev, "ready_pin", "RF")
         wait_cycles = 0
 
+        # Выставляем RD=1 без преждевременного синхронного _on_pin_rd_change до завершения wait-states:
+        self.pins.RD._val = 1
         if target_dev is not None and hasattr(target_dev, "start_read"):
             target_dev.start_read(addr - target_dev.start)
 
@@ -905,6 +907,7 @@ class MemoryBus:
             wait_cycles += 1
 
         data = self.read8(addr)
+        self._databus = data & 0xFF
         self.pins.RD.set(0)
         return data, wait_cycles
 
@@ -915,7 +918,8 @@ class MemoryBus:
         """
         addr &= self.mask
         val &= 0xFF
-        self.pins.WR.set(1)
+        self._addressbus = addr
+        self._databus = val
 
         target_dev = None
         for dev in self._devices_list:
@@ -926,6 +930,8 @@ class MemoryBus:
         ready_pin_name = getattr(target_dev, "ready_pin", "RF")
         wait_cycles = 0
 
+        # Выставляем WR=1 без преждевременной записи по старому адресу до start_write:
+        self.pins.WR._val = 1
         if target_dev is not None and hasattr(target_dev, "start_write"):
             target_dev.start_write(addr - target_dev.start, val)
         else:

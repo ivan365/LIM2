@@ -926,9 +926,20 @@ def run_sim(
 
     if gui:
         try:
-            from .gui import launch_simulator_gui
-        except (ImportError, ValueError):
-            from gui import launch_simulator_gui
+            try:
+                from .gui import launch_simulator_gui
+            except (ImportError, ValueError):
+                from gui import launch_simulator_gui
+        except (ImportError, ModuleNotFoundError) as e:
+            if "_tkinter" in str(e) or "tkinter" in str(e):
+                print("\n❌ Ошибка запуска GUI: в текущем окружении Python отсутствует модуль Tkinter (_tkinter).")
+                print("💡 Как исправить:")
+                print("   1) Установить Tkinter для Homebrew Python 3.15:")
+                print("      brew install python-tk@3.15")
+                print("   2) Или запустить через установленный Python 3.14:")
+                print("      python3.14 ./cpu.py -g\n")
+                return
+            raise
         initial_ms = int(speed) if speed > 0 else 50
         launch_simulator_gui(cpu, max_steps=max_steps, initial_speed_ms=initial_ms)
         return

@@ -50,11 +50,16 @@ class VectorList:
 
 class LIM2CPU(BaseCPU):
     """
-    Процессор архитектуры LIM M2 (по спецификации LIM2 Datasheet).
-      - 16-битные регистры R0..R7, аккумуляторы ACCA/ACCB
+    Процессор архитектуры LIM M2 (по спецификации LIM2 Technical Reference Manual Rev 2.1):
+      - 16-битные регистры R0..R7, аккумуляторы ACCA/ACCB и остаточный регистр ALU_RESIDUAL
       - 32-битный указатель PTREG и стековый регистр SREG (SP) (линейная адресация до 4 ГБ)
-      - Регистр состояния FREG (16 бит)
+      - 32-битный регистр состояния и управления FREG (ячейки 128=freg.l и 133=freg.h)
+      - 8-битная внешняя шина данных D0..D7 с побайтовой сериализацией BIU (1, 2, 4 байта LE) и ожиданием RF (DWR=0 / WWR=1)
+      - Многотактовая итеративная арифметика (макс. Fmax):
+          * MUL: 8 итераций Radix-4 (2 бита/такт) + 2 байта выборки = 10 тактов
+          * DIV / MOD: 16 итераций Radix-2 (shift-and-subtract) + 2 байта выборки = 18 тактов
       - Массив из 32 системных 32-битных векторов (IR0..IR15, PV0..PV13, PV14..PV15 границы RAM)
+      - 4 встроенных аппаратных таймера (T1..T4, TSR) с переносом остатка тактов
       - 32 базовых опкода (0..31)
     """
 
@@ -67,16 +72,19 @@ class LIM2CPU(BaseCPU):
         for i in range(8):
             self.reg(f"r{i}", bits=16, default=0, indexed=True, title=f"R{i}")
 
-        # Служебные аккумуляторы ALU
+        # Служебные аккумуляторы и остаточная защёлка АЛУ
         self.reg("acca", bits=16, default=0, title="ACCA", is_acc=True, is_aux=True, block="ALU")
         self.reg("accb", bits=16, default=0, title="ACCB", is_acc=True, is_aux=True, block="ALU")
+        self.reg("alu_residual", bits=16, default=0, title="RESID", is_aux=True, block="ALU")
 
         # Системный указатель стека SREG / SP (32 бита)
         self.reg("sreg", bits=32, default=0, aliases=["sp"], title="SREG", role="Stack 32b", block="SYS")
 
-        # Регистр состояния и флагов FREG (16 бит) по Разделу 4 Даташита LIM2:
+        # Регистр состояния и флагов FREG (32 бита):
         # [0]=ZF, [1]=CF, [2]=OF, [3]=EM, [4]=CMP0, [5]=CMP1, [6]=CLK0, [7]=CLK1,
-        # [8]=SSRC, [9]=MIE, [10]=DWR, [11]=PRV, [12]=AIP, [13]=DBIT, [14]=SMOD, [15]=INTR
+        # [8]=SSRC, [9]=MIE, [10]=DWR, [11]=PRV, [12]=AIP, [13]=DBIT, [14]=SMOD, [15]=INTR,
+        # [16]=WWR (Wait on Write), [17]=PCE (Page Cache Enable),
+        # [18..21]=T1_IE..T4_IE, [22]=KBD_IE, [23]=DBG (Debug/SingleStep)
         flag_layout = [
             ("ZF", "Zero", 0),
             ("CF", "Carry", 1),
@@ -94,8 +102,17 @@ class LIM2CPU(BaseCPU):
             ("DBIT", "DispBit", 13),
             ("SMOD", "ShiftMod", 14),
             ("INTR", "InIntr", 15),
+            # Старшие флаги 32-битного FREG (биты 16..31):
+            ("WWR", "WaitOnWrite", 16),
+            ("PCE", "PageCacheEn", 17),
+            ("T1_IE", "T1IntEn", 18),
+            ("T2_IE", "T2IntEn", 19),
+            ("T3_IE", "T3IntEn", 20),
+            ("T4_IE", "T4IntEn", 21),
+            ("KBD_IE", "KbdIntEn", 22),
+            ("DBG", "DebugTrap", 23),
         ]
-        self.reg("freg", bits=16, default=0x1800, title="FREG", is_flag=True, flag_layout=flag_layout, block="STATUS")
+        self.reg("freg", bits=32, default=0x00001800, title="FREG", is_flag=True, flag_layout=flag_layout, block="STATUS")
 
         # Расширенный 32-битный регистр указателя (до 4 ГБ)
         self.reg("ptreg", bits=32, default=0, title="PTREG", role="Pointer 32b", block="ADDR")
@@ -118,6 +135,7 @@ class LIM2CPU(BaseCPU):
         self.pin("MREQ", mode="OUT", title="Memory Request")
         self.pin("IORQ", mode="OUT", title="I/O Request")
         self.pin("IRQ", mode="IN", title="Interrupt Request")
+        self.pin("RDI", mode="IN", title="Raw Direct Interrupt")
         self.pin("IA", mode="OUT", title="Interrupt Acknowledge")
         self.pin("HALT", mode="OUT", title="Halt Output")
         self.pin("RESET", mode="IN", title="Reset Input")
@@ -138,13 +156,22 @@ class LIM2CPU(BaseCPU):
         self.t4_reload = 0
         self.tsr = 0
 
+        # Состояние BIU, телеметрия тактов и отслеживание инициализированных векторов IVT:
+        self._step_bus_cycles = 0
+        self._step_wait_cycles = 0
+        self._step_alu_cycles = 0
+        self.last_instruction_cycles = 0
+        self.last_wait_cycles = 0
+        self._vector_configured = [False] * 16
+
     def on_start(self):
-        """2. Что процессор делает сразу при старте (сброс регистров, установка PC)."""
+        """2. Аппаратный сброс (RESET): напрямую PC=0x00000000 (без чтения INT_VEC0), FREG=0x00001800."""
         self.pc = 0x00000000
         self.acca = 0
         self.accb = 0
-        # При старте/сбросе ядро находится в режиме супервизора PRV=1 (бит 11) и автоинкремент AIP=1 (бит 12):
-        self.freg = 0x1800
+        self.alu_residual = 0
+        # При старте/сбросе: PRV=1 (бит 11), AIP=1 (бит 12), DWR=0 (бит 10):
+        self.freg = 0x00001800
         self.ptreg = 0
         self.sreg = 0
         self.sys_regs_ext = [0] * 15
@@ -160,12 +187,43 @@ class LIM2CPU(BaseCPU):
         self.t4_reload = 0
         self.tsr = 0
 
+        self._step_bus_cycles = 0
+        self._step_wait_cycles = 0
+        self._step_alu_cycles = 0
+        self.last_instruction_cycles = 0
+        self.last_wait_cycles = 0
+        self._vector_configured = [False] * 16
+
         for i in range(32):
             self.vectors[i] = 0
         for i in range(8):
             self.set_reg(i, 0)
+        if hasattr(self, "pins"):
+            self.pins.HALT.set(0)
+            self.pins.IA.set(0)
+            self.pins.RD.set(0)
+            self.pins.WR.set(0)
         if hasattr(self.bus, "set_mode"):
             self.bus.set_mode("32bit")
+
+    def _sync_tsr_to_freg_hi(self) -> None:
+        """Синхронизирует зеркальные маски T1_IE..T4_IE из TSR[11:8] в FREG_HI[21:18]."""
+        t1_ie = (self.tsr >> 11) & 1
+        t2_ie = (self.tsr >> 10) & 1
+        t3_ie = (self.tsr >> 9) & 1
+        t4_ie = (self.tsr >> 8) & 1
+        mask = (t1_ie << 18) | (t2_ie << 19) | (t3_ie << 20) | (t4_ie << 21)
+        self.freg = (self.freg & ~(0xF << 18)) | mask
+
+    def _sync_freg_hi_to_tsr(self) -> None:
+        """Синхронизирует зеркальные маски T1_IE..T4_IE из FREG_HI[21:18] в TSR[11:8]."""
+        t1_ie = (self.freg >> 18) & 1
+        t2_ie = (self.freg >> 19) & 1
+        t3_ie = (self.freg >> 20) & 1
+        t4_ie = (self.freg >> 21) & 1
+        mask = (t1_ie << 11) | (t2_ie << 10) | (t3_ie << 9) | (t4_ie << 8)
+        self.tsr = (self.tsr & ~(0xF << 8)) | mask
+        self.sys_regs_ext[78 - 64] = self.tsr & 0xFFFF
 
     def read_sys_cell(self, reg_id: int) -> int:
         """Чтение квантованной 16-битной ячейки системного регистра по её номеру REG_ID (0..255)."""
@@ -195,6 +253,8 @@ class LIM2CPU(BaseCPU):
             return self.sys_regs_ext[reg_id - 64] & 0xFFFF
         elif reg_id == 128:
             return self.freg & 0xFFFF
+        elif reg_id == 133:
+            return (self.freg >> 16) & 0xFFFF
         elif reg_id == 129:
             return self.sreg & 0xFFFF
         elif reg_id == 130:
@@ -205,6 +265,15 @@ class LIM2CPU(BaseCPU):
             return (self.ptreg >> 16) & 0xFFFF
         return 0
 
+    def _raise_fault(self, vector_num: int) -> bool:
+        """
+        Вызов аппаратной ловушки ядра (векторы 1..7, безусловно независимо от MIE).
+        Срабатывает, если обработчик вектора был настроен (ненулевой или явно записан).
+        """
+        if 0 <= vector_num < 16 and (self.vectors[vector_num] != 0 or self._vector_configured[vector_num]):
+            return self.trigger_irq(vector_num, force=True)
+        return False
+
     def write_sys_cell(self, reg_id: int, val16: int) -> None:
         """Запись в квантованную 16-битную ячейку системного регистра с контролем привилегий."""
         val16 &= 0xFFFF
@@ -213,7 +282,10 @@ class LIM2CPU(BaseCPU):
             cur_prv = (self.freg >> 11) & 1
             # Защита зон привилегий (PVZ_VEC: векторы 16..29, ячейки 32..59):
             if 16 <= vec_idx <= 29 and cur_prv == 0 and not self.in_privilege_zone():
+                self._raise_fault(3)  # PROT_FAULT
                 return
+            if 0 <= vec_idx < 16:
+                self._vector_configured[vec_idx] = True
             old32 = self.vectors[vec_idx]
             if reg_id % 2 == 0:
                 self.vectors[vec_idx] = (old32 & 0xFFFF0000) | val16
@@ -250,13 +322,20 @@ class LIM2CPU(BaseCPU):
             elif reg_id == 77:
                 self.t4_reload = val16
             elif reg_id == 78:
-                self.tsr = val16
+                self.tsr = val16 & 0xFFF0
+                self._sync_tsr_to_freg_hi()
         elif reg_id == 128:
             cur_prv = (self.freg >> 11) & 1
             target_prv = (val16 >> 11) & 1
             if cur_prv == 0 and target_prv == 1 and not self.in_privilege_zone():
                 val16 &= ~(1 << 11)
-            self.freg = val16
+                self.freg = (self.freg & 0xFFFF0000) | (val16 & 0xFFFF)
+                self._raise_fault(3)  # PROT_FAULT: попытка повышения PRV вне зоны PZV
+                return
+            self.freg = (self.freg & 0xFFFF0000) | (val16 & 0xFFFF)
+        elif reg_id == 133:
+            self.freg = (self.freg & 0x0000FFFF) | ((val16 & 0x00FF) << 16)
+            self._sync_freg_hi_to_tsr()
         elif reg_id == 129:
             self.sreg = (self.sreg & 0xFFFF0000) | val16
         elif reg_id == 130:
@@ -304,17 +383,155 @@ class LIM2CPU(BaseCPU):
         """Совместимость: адрес защищен от записи пользователем, если он находится вне диапазона RAM."""
         return not self.can_write_address(addr)
 
+    # --------------------------------------------------------------------------
+    # BIU (Bus Interface Unit): 8-битная сериализация 1/2/4 байта (Little-Endian)
+    # и потактовое ожидание RF при DWR=0 / WWR=1
+    # --------------------------------------------------------------------------
+    def _find_bus_device(self, addr: int):
+        """Находит подключенное устройство шины, которому принадлежит физический адрес."""
+        devs = getattr(self.bus, "_devices_list", None)
+        if devs:
+            for dev in devs:
+                if dev.start <= addr <= dev.end:
+                    return dev
+        return None
+
+    def _device_has_wait_states(self, dev) -> bool:
+        if dev is None:
+            return False
+        if getattr(dev, "latency", 0) > 0:
+            return True
+        if getattr(dev, "miss_latency", 0) > 0 or getattr(dev, "hit_latency", 0) > 0:
+            return True
+        return False
+
+    def _biu_read8(self, addr: int) -> int:
+        """1-байтовый цикл чтения BIU по шине D0..D7 с учетом DWR и RF wait states."""
+        addr &= 0xFFFFFFFF
+        self._step_bus_cycles += 1
+        dwr = (self.freg >> 10) & 1
+        dev = self._find_bus_device(addr)
+        if dwr == 0 and self._device_has_wait_states(dev) and hasattr(self.bus, "read_handshake"):
+            data, waits = self.bus.read_handshake(addr)
+            self._step_wait_cycles += waits
+            return data & 0xFF
+        return self.bus.read8(addr) & 0xFF
+
+    def _biu_read16(self, addr: int) -> int:
+        """2-байтовый цикл чтения BIU (Little-Endian: addr -> lo, addr+1 -> hi)."""
+        lo = self._biu_read8(addr)
+        hi = self._biu_read8((addr + 1) & 0xFFFFFFFF)
+        return ((hi << 8) | lo) & 0xFFFF
+
+    def _biu_read32(self, addr: int) -> int:
+        """4-байтовый цикл чтения BIU (Little-Endian: addr..addr+3)."""
+        b0 = self._biu_read8(addr)
+        b1 = self._biu_read8((addr + 1) & 0xFFFFFFFF)
+        b2 = self._biu_read8((addr + 2) & 0xFFFFFFFF)
+        b3 = self._biu_read8((addr + 3) & 0xFFFFFFFF)
+        return ((b3 << 24) | (b2 << 16) | (b1 << 8) | b0) & 0xFFFFFFFF
+
+    def _biu_write8(self, addr: int, val: int, check_wwr: bool = False) -> None:
+        """1-байтовый цикл записи BIU по шине D0..D7 с учетом DWR, WWR и RF wait states."""
+        addr &= 0xFFFFFFFF
+        val &= 0xFF
+        self._step_bus_cycles += 1
+        dwr = (self.freg >> 10) & 1
+        wwr = (self.freg >> 16) & 1
+        is_ram = self.is_ram_address(addr)
+        dev = self._find_bus_device(addr)
+        need_wwr_handshake = check_wwr and (wwr == 1) and (not is_ram)
+        need_dwr_handshake = (dwr == 0) and self._device_has_wait_states(dev)
+        if (need_wwr_handshake or need_dwr_handshake) and hasattr(self.bus, "write_handshake"):
+            waits = self.bus.write_handshake(addr, val)
+            self._step_wait_cycles += waits
+        else:
+            self.bus.write8(addr, val)
+
+    def _biu_write16(self, addr: int, val: int, check_wwr: bool = False) -> None:
+        """2-байтовый цикл записи BIU (Little-Endian: addr <- lo, addr+1 <- hi)."""
+        val &= 0xFFFF
+        self._biu_write8(addr, val & 0xFF, check_wwr=check_wwr)
+        self._biu_write8((addr + 1) & 0xFFFFFFFF, (val >> 8) & 0xFF, check_wwr=check_wwr)
+
+    def _biu_write32(self, addr: int, val: int, check_wwr: bool = False) -> None:
+        """4-байтовый цикл записи BIU (Little-Endian: addr..addr+3)."""
+        val &= 0xFFFFFFFF
+        self._biu_write8(addr, val & 0xFF, check_wwr=check_wwr)
+        self._biu_write8((addr + 1) & 0xFFFFFFFF, (val >> 8) & 0xFF, check_wwr=check_wwr)
+        self._biu_write8((addr + 2) & 0xFFFFFFFF, (val >> 16) & 0xFF, check_wwr=check_wwr)
+        self._biu_write8((addr + 3) & 0xFFFFFFFF, (val >> 24) & 0xFF, check_wwr=check_wwr)
+
+    def _fetch8(self) -> int:
+        """Выборка 1 байта инструкции через BIU с продвижением PC."""
+        b = self._biu_read8(self.pc)
+        self.pc = (self.pc + 1) & 0xFFFFFFFF
+        return b
+
+    def _fetch16(self) -> int:
+        """Выборка 16-битного слова (2 байта LE) через BIU с продвижением PC."""
+        val = self._biu_read16(self.pc)
+        self.pc = (self.pc + 2) & 0xFFFFFFFF
+        return val
+
+    def _fetch32(self) -> int:
+        """Выборка 32-битного адреса (4 байта LE) через BIU с продвижением PC."""
+        val = self._biu_read32(self.pc)
+        self.pc = (self.pc + 4) & 0xFFFFFFFF
+        return val
+
+    # --------------------------------------------------------------------------
+    # Аппаратные многотактовые алгоритмы АЛУ (Max-Fmax Radix-4 MUL & Radix-2 DIV/MOD)
+    # --------------------------------------------------------------------------
+    @staticmethod
+    def _alu_mul_radix4(a: int, b: int):
+        """
+        8-тактовый итеративный умножитель Radix-4 (2 бита множителя за такт).
+        Не требует комбинационной 16x16 матрицы -> крит. путь ограничен 16-бит сумматором.
+        Возвращает: (low16, high16, alu_cycles=8).
+        """
+        a &= 0xFFFF
+        b &= 0xFFFF
+        acc = 0
+        for step in range(8):
+            pair = (b >> (2 * step)) & 0b11
+            if pair == 1:
+                acc += a << (2 * step)
+            elif pair == 2:
+                acc += a << (2 * step + 1)
+            elif pair == 3:
+                acc += (a + (a << 1)) << (2 * step)
+        return acc & 0xFFFF, (acc >> 16) & 0xFFFF, 8
+
+    @staticmethod
+    def _alu_divmod_radix2(dividend: int, divisor: int):
+        """
+        16-тактовый итеративный делитель Radix-2 (shift-and-subtract).
+        100% побитовая точность: A = Q * B + R, одновременно вычисляет частное и остаток.
+        Возвращает: (quotient, remainder, alu_cycles=16).
+        """
+        dividend &= 0xFFFF
+        divisor &= 0xFFFF
+        rem = 0
+        quot = 0
+        for bit in range(15, -1, -1):
+            rem = (rem << 1) | ((dividend >> bit) & 1)
+            if rem >= divisor:
+                rem -= divisor
+                quot |= (1 << bit)
+        return quot & 0xFFFF, rem & 0xFFFF, 16
+
     def trigger_irq(self, vector_num: int = 0, force: bool = False) -> bool:
         """
         Аппаратный вызов прерывания по вектору IRQ (0..15).
-        Сохраняет 32-битный PC в стек SP, устанавливает INTR=1 во FREG.
+        Сохраняет 32-битный PC в стек SP (4 байтовых цикла BIU), устанавливает INTR=1 во FREG.
         """
         if not force and not (self.freg & (1 << 9)):
             return False
 
-        # Сохранение 32-битного PC в стек SREG (SP)
+        # Сохранение 32-битного PC в стек SREG (SP) через BIU (4 последовательных байта LE)
         self.sreg = (self.sreg - 4) & 0xFFFFFFFF
-        self.bus.write32(self.sreg, self.pc & 0xFFFFFFFF, little_endian=True)
+        self._biu_write32(self.sreg, self.pc & 0xFFFFFFFF)
 
         vec_idx = min(15, max(0, vector_num))
         self.pc = self.vectors[vec_idx] & 0xFFFFFFFF
@@ -328,39 +545,79 @@ class LIM2CPU(BaseCPU):
         """
         Универсальный декодер целевого 32-битного адреса для инструкций ветвления (JMP, JO, JNO, JZ, JNZ, CALL):
           0 (00): Прямой 32-битный адрес imm32 (5 байтов)
-          1 (01): Косвенный адрес из памяти [ADDR] (5 байтов)
+          1 (01): Косвенный адрес из памяти [ADDR] (5 байтов + 4 байта чтение указателя)
           2 (10): Адрес из указателя [PTREG] (1 байт)
           3 (11): Адрес из пары РОН [Rh:Rl] (2 байта)
         """
         if src_mode == 0:
-            target = self.bus.read32(self.pc, little_endian=True)
-            self.pc += 4
-            return target & 0xFFFFFFFF
+            return self._fetch32()
         elif src_mode == 1:
-            ptr32 = self.bus.read32(self.pc, little_endian=True)
-            self.pc += 4
-            target = self.bus.read32(ptr32, little_endian=True)
-            return target & 0xFFFFFFFF
+            ptr32 = self._fetch32()
+            return self._biu_read32(ptr32)
         elif src_mode == 2:
+            self._step_alu_cycles += 1
             return self.ptreg & 0xFFFFFFFF
         elif src_mode == 3:
-            b1 = self.bus.read8(self.pc)
-            self.pc += 1
+            b1 = self._fetch8()
             r_hi = (b1 >> 5) & 0x07
             r_lo = (b1 >> 2) & 0x07
+            self._step_alu_cycles += 1
             return (((self.get_reg(r_hi) & 0xFFFF) << 16) | (self.get_reg(r_lo) & 0xFFFF)) & 0xFFFFFFFF
         return 0
 
+    def _write_memory(self, addr: int, val: int, ds: int) -> None:
+        """
+        Запись в память с контролем привилегий (PROT_FAULT при нарушении) и поддержкой бита WWR
+        (Wait on Write, бит 16 FREG) и DWR (бит 10 FREG) через 8-битный BIU.
+        """
+        if not self.can_write_address(addr):
+            self._raise_fault(3)  # PROT_FAULT
+            return
+
+        if ds == 0:
+            self._biu_write8(addr, val & 0xFF, check_wwr=True)
+        else:
+            self._biu_write16(addr, val & 0xFFFF, check_wwr=True)
+
     def on_step(self):
         """
-        Выборка, сборка опкода и исполнение инструкции.
-        Все операции с PC выполняются вручную и пошагово.
+        Выборка, сборка опкода и исполнение инструкции через 8-битный BIU.
+        Все операции с PC и побайтовые циклы шины выполняются строго детерминированно.
         """
+        self._step_bus_cycles = 0
+        self._step_wait_cycles = 0
+        self._step_alu_cycles = 0
+
+        # Проверка аппаратного сброса на ножке RESET (напрямую PC <- 0x00000000):
+        if hasattr(self, "pins") and self.pins.RESET.get() == 1:
+            self.on_start()
+            self.pins.RESET.set(0)
+            self.last_instruction_cycles = 1
+            self.last_wait_cycles = 0
+            return
+
         # Сброс строба подтверждения прерывания IA при начале исполнения команд обработчика:
         if hasattr(self, "pins") and self.pins.IA.get() == 1:
             self.pins.IA.set(0)
 
-        # 0. Проверка аппаратного запроса прерывания на ножке IRQ:
+        # 0a. Немаскируемое аппаратное прерывание RDI (Raw Direct Interrupt, игнорирует MIE):
+        if hasattr(self, "pins") and self.pins.RDI.get() == 1 and not (self.freg & (1 << 15)):
+            self.pins.RDI.set(0)
+            self.pins.IA.set(1)
+            if hasattr(self.bus, "_devices_list"):
+                for dev in self.bus._devices_list:
+                    if hasattr(dev, "on_step"):
+                        dev.on_step()
+            vec = self.bus.databus & 0x0F if hasattr(self.bus, "databus") else 0
+            if self.trigger_irq(vec, force=True):
+                total_cycles = max(1, self._step_bus_cycles + self._step_wait_cycles + 1)
+                self.last_instruction_cycles = total_cycles
+                self.last_wait_cycles = self._step_wait_cycles
+                self.cycles += max(0, total_cycles - 1)
+                self._update_timers(cycles=total_cycles)
+                return
+
+        # 0b. Проверка маскируемого аппаратного запроса прерывания на ножке IRQ:
         if hasattr(self, "pins") and self.pins.IRQ.get() == 1:
             if (self.freg & (1 << 9)) and not (self.freg & (1 << 15)):
                 # Аппаратное рукопожатие: строб IA=1 (Interrupt Acknowledge)
@@ -372,14 +629,23 @@ class LIM2CPU(BaseCPU):
                             dev.on_step()
                 vec = self.bus.databus & 0x0F if hasattr(self.bus, "databus") else 0
                 if self.trigger_irq(vec, force=False):
+                    total_cycles = max(1, self._step_bus_cycles + self._step_wait_cycles + 1)
+                    self.last_instruction_cycles = total_cycles
+                    self.last_wait_cycles = self._step_wait_cycles
+                    self.cycles += max(0, total_cycles - 1)
+                    self._update_timers(cycles=total_cycles)
                     return
-            elif self.trigger_irq(0, force=False):
+            elif not (self.freg & (1 << 15)) and self.trigger_irq(0, force=False):
+                total_cycles = max(1, self._step_bus_cycles + self._step_wait_cycles + 1)
+                self.last_instruction_cycles = total_cycles
+                self.last_wait_cycles = self._step_wait_cycles
+                self.cycles += max(0, total_cycles - 1)
+                self._update_timers(cycles=total_cycles)
                 return
 
-        # 1. Выборка октета 0:
+        # 1. Выборка октета 0 через 8-битный BIU:
         self.addressbus = self.pc
-        b0 = self.bus.read8(self.pc)
-        self.pc += 1
+        b0 = self._fetch8()
         self.databus = b0
 
         # [7:3] — Opcode (5 бит), [2:0] — Config / Args (3 бита в первом байте)
@@ -387,74 +653,85 @@ class LIM2CPU(BaseCPU):
         cfg = b0 & 0x07
 
         # ----------------------------------------------------------------------
-        # 0: NOP (1 байт)
+        # 0: NOP (1 байт: 1 такт, сброс остаточной защёлки ALU_RESIDUAL)
         # ----------------------------------------------------------------------
         if opcode == 0b00000:
-            pass
+            self.alu_residual = 0
 
         # ----------------------------------------------------------------------
-        # 1: ADD Rd, Rs0, Rs1 (2 байта: Rd = Rs0 + Rs1)
+        # 1: ADD Rd, Rs0, Rs1 (2 байта: 3 такта, Rd = Rs0 + Rs1)
         # ----------------------------------------------------------------------
         elif opcode == 0b00001:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            val0 = self.get_reg(rs0)
-            val1 = self.get_reg(rs1)
+            val0 = self.get_reg(rs0) & 0xFFFF
+            val1 = self.get_reg(rs1) & 0xFFFF
             self.acca, self.accb = val0, val1
             res = val0 + val1
+            self.alu_residual = 1 if res > 0xFFFF else 0
             self.set_reg(rd, res & 0xFFFF)
-            self._update_flags(res)
+            self._update_add_flags(val0, val1, res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 2: SUB Rd, Rs0, Rs1 (2 байта: Rd = Rs0 - Rs1)
+        # 2: SUB Rd, Rs0, Rs1 (2 байта: 3 такта, Rd = Rs0 - Rs1)
         # ----------------------------------------------------------------------
         elif opcode == 0b00010:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            val0 = self.get_reg(rs0)
-            val1 = self.get_reg(rs1)
+            val0 = self.get_reg(rs0) & 0xFFFF
+            val1 = self.get_reg(rs1) & 0xFFFF
             self.acca, self.accb = val0, val1
             res = val0 - val1
+            self.alu_residual = 1 if val0 < val1 else 0
             self.set_reg(rd, res & 0xFFFF)
-            self._update_flags(res)
+            self._update_sub_flags(val0, val1, res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 3: MUL Rd, Rs0, Rs1 (2 байта: Rd = (Rs0 * Rs1) & 0xFFFF)
+        # 3: MUL Rd, Rs0, Rs1 (2 байта: 10 тактов = 2 выборки + 8 итераций Radix-4)
         # ----------------------------------------------------------------------
         elif opcode == 0b00011:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            val0 = self.get_reg(rs0)
-            val1 = self.get_reg(rs1)
+            val0 = self.get_reg(rs0) & 0xFFFF
+            val1 = self.get_reg(rs1) & 0xFFFF
             self.acca, self.accb = val0, val1
-            res = val0 * val1
-            self.set_reg(rd, res & 0xFFFF)
-            self._update_flags(res)
+            low16, high16, alu_cyc = self._alu_mul_radix4(val0, val1)
+            self.alu_residual = high16
+            self.set_reg(rd, low16)
+            self._update_mul_flags(low16, high16)
+            self._step_alu_cycles += alu_cyc
 
         # ----------------------------------------------------------------------
-        # 4: DIV Rd, Rs0, Rs1 (2 байта: Rd = Rs0 // Rs1)
+        # 4: DIV Rd, Rs0, Rs1 (2 байта: 18 тактов = 2 выборки + 16 итераций Radix-2)
         # ----------------------------------------------------------------------
         elif opcode == 0b00100:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            val0 = self.get_reg(rs0)
-            val1 = self.get_reg(rs1)
+            val0 = self.get_reg(rs0) & 0xFFFF
+            val1 = self.get_reg(rs1) & 0xFFFF
             self.acca, self.accb = val0, val1
             if val1 == 0:
-                self.freg |= (1 << 3) | 1  # EM=1, ZF=1
-                res = 0
+                self.freg = (self.freg & ~0x07) | (1 << 3) | 1  # EM=1, ZF=1, CF=0, OF=0
+                self.alu_residual = 0
+                self.set_reg(rd, 0)
+                self._step_alu_cycles += 16
+                self._raise_fault(1)  # DIV_ZERO -> ISR Vector 1
             else:
-                res = val0 // val1
-                self._update_flags(res)
-            self.set_reg(rd, res & 0xFFFF)
+                quot, rem, alu_cyc = self._alu_divmod_radix2(val0, val1)
+                self.alu_residual = rem
+                self.set_reg(rd, quot)
+                self._update_divmod_flags(quot)
+                self._step_alu_cycles += alu_cyc
 
         # ----------------------------------------------------------------------
         # 5: LMR (Загрузка в регистр из памяти/непосредственных данных: 2..6 байт)
@@ -464,43 +741,38 @@ class LIM2CPU(BaseCPU):
         elif opcode == 0b00101:
             ds = (cfg >> 2) & 1
             src_mode = cfg & 0b11
-            if src_mode == 0:  # Непосредственные данные
-                b1 = self.bus.read8(self.pc); self.pc += 1
+            if src_mode == 0:  # Непосредственные данные (3..4 байта)
+                b1 = self._fetch8()
                 rd = (b1 >> 5) & 0x07
-                if ds == 0:
-                    data = self.bus.read8(self.pc); self.pc += 1
-                else:
-                    data = self.bus.read16(self.pc, little_endian=True); self.pc += 2
+                data = self._fetch8() if ds == 0 else self._fetch16()
                 self.set_reg(rd, data & (0xFF if ds == 0 else 0xFFFF))
             elif src_mode == 1:  # [ADDR] (6 байт: опкод + rd + 4 байта addr32)
-                b1 = self.bus.read8(self.pc); self.pc += 1
+                b1 = self._fetch8()
                 rd = (b1 >> 5) & 0x07
-                ea = self.bus.read32(self.pc, little_endian=True); self.pc += 4
-                if ds == 0:
-                    data = self.bus.read8(ea)
-                else:
-                    data = self.bus.read16(ea, little_endian=True)
+                ea = self._fetch32()
+                data = self._biu_read8(ea) if ds == 0 else self._biu_read16(ea)
                 self.set_reg(rd, data & (0xFF if ds == 0 else 0xFFFF))
-            elif src_mode == 2:  # [PTREG] (2 байта: опкод + rd)
-                b1 = self.bus.read8(self.pc); self.pc += 1
+            elif src_mode == 2:  # [PTREG] (2 байта: опкод + rd; автоинкремент при AIP=1)
+                b1 = self._fetch8()
                 rd = (b1 >> 5) & 0x07
                 ea = self.ptreg & 0xFFFFFFFF
+                aip = (self.freg >> 12) & 1
                 if ds == 0:
-                    data = self.bus.read8(ea)
-                    self.ptreg = (self.ptreg + 1) & 0xFFFFFFFF
+                    data = self._biu_read8(ea)
+                    if aip:
+                        self.ptreg = (self.ptreg + 1) & 0xFFFFFFFF
                 else:
-                    data = self.bus.read16(ea, little_endian=True)
-                    self.ptreg = (self.ptreg + 2) & 0xFFFFFFFF
+                    data = self._biu_read16(ea)
+                    if aip:
+                        self.ptreg = (self.ptreg + 2) & 0xFFFFFFFF
                 self.set_reg(rd, data & (0xFF if ds == 0 else 0xFFFF))
             elif src_mode == 3:  # [Rh:Rl] (2 байта: опкод + Rh:Rl)
-                b1 = self.bus.read8(self.pc); self.pc += 1
+                b1 = self._fetch8()
                 rd_hi = (b1 >> 5) & 0x07
                 rs_lo = (b1 >> 2) & 0x07
+                self._step_alu_cycles += 1
                 ea = (((self.get_reg(rd_hi) & 0xFFFF) << 16) | (self.get_reg(rs_lo) & 0xFFFF)) & 0xFFFFFFFF
-                if ds == 0:
-                    data = self.bus.read8(ea)
-                else:
-                    data = self.bus.read16(ea, little_endian=True)
+                data = self._biu_read8(ea) if ds == 0 else self._biu_read16(ea)
                 self.set_reg(rd_hi, data & (0xFF if ds == 0 else 0xFFFF))
 
         # ----------------------------------------------------------------------
@@ -511,65 +783,61 @@ class LIM2CPU(BaseCPU):
         elif opcode == 0b00110:
             ds = (cfg >> 2) & 1
             dst_mode = cfg & 0b11
+            aip = (self.freg >> 12) & 1
             if dst_mode == 0:  # Непосредственные данные в [PTREG]
-                b1 = self.bus.read8(self.pc); self.pc += 1
+                self._fetch8()
                 if ds == 0:
-                    val = self.bus.read8(self.pc); self.pc += 1
-                    if self.can_write_address(self.ptreg):
-                        self.bus.write8(self.ptreg, val & 0xFF)
-                    self.ptreg = (self.ptreg + 1) & 0xFFFFFFFF
+                    val = self._fetch8()
+                    self._write_memory(self.ptreg, val, 0)
+                    if aip:
+                        self.ptreg = (self.ptreg + 1) & 0xFFFFFFFF
                 else:
-                    val = self.bus.read16(self.pc, little_endian=True); self.pc += 2
-                    if self.can_write_address(self.ptreg):
-                        self.bus.write16(self.ptreg, val & 0xFFFF, little_endian=True)
-                    self.ptreg = (self.ptreg + 2) & 0xFFFFFFFF
+                    val = self._fetch16()
+                    self._write_memory(self.ptreg, val, 1)
+                    if aip:
+                        self.ptreg = (self.ptreg + 2) & 0xFFFFFFFF
             elif dst_mode == 1:  # Запись регистра в [ADDR] (6 байт)
-                b1 = self.bus.read8(self.pc); self.pc += 1
+                b1 = self._fetch8()
                 rs = (b1 >> 5) & 0x07
                 val = self.get_reg(rs)
-                ea = self.bus.read32(self.pc, little_endian=True); self.pc += 4
-                if self.can_write_address(ea):
-                    if ds == 0:
-                        self.bus.write8(ea, val & 0xFF)
-                    else:
-                        self.bus.write16(ea, val & 0xFFFF, little_endian=True)
+                ea = self._fetch32()
+                self._write_memory(ea, val, ds)
             elif dst_mode == 2:  # Запись регистра в [PTREG] (2 байта)
-                b1 = self.bus.read8(self.pc); self.pc += 1
+                b1 = self._fetch8()
                 rs = (b1 >> 5) & 0x07
                 val = self.get_reg(rs)
-                if self.can_write_address(self.ptreg):
-                    if ds == 0:
-                        self.bus.write8(self.ptreg, val & 0xFF)
-                    else:
-                        self.bus.write16(self.ptreg, val & 0xFFFF, little_endian=True)
-                if ds == 0:
-                    self.ptreg = (self.ptreg + 1) & 0xFFFFFFFF
-                else:
-                    self.ptreg = (self.ptreg + 2) & 0xFFFFFFFF
+                self._write_memory(self.ptreg, val, ds)
+                if aip:
+                    self.ptreg = (self.ptreg + (1 if ds == 0 else 2)) & 0xFFFFFFFF
+            else:
+                # Режим 0b11 зарезервирован для LRM (ILLEGAL_OP -> Vector 2)
+                self._raise_fault(2)
 
         # ----------------------------------------------------------------------
-        # 7: LRR Rd, Rs (2 байта: прямое копирование между РОН)
+        # 7: LRR Rd, Rs (2 байта: 3 такта, прямое копирование между РОН)
         # ----------------------------------------------------------------------
         elif opcode == 0b00111:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs = (b1 >> 5) & 0x07
             self.set_reg(rd, self.get_reg(rs))
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 8: CMP Rs0, Rs1 (2 байта: сравнение операндов)
+        # 8: CMP Rs0, Rs1 (2 байта: 3 такта, сравнение операндов)
         # ----------------------------------------------------------------------
         elif opcode == 0b01000:
             rs0 = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs1 = (b1 >> 5) & 0x07
-            val0 = self.get_reg(rs0)
-            val1 = self.get_reg(rs1)
+            val0 = self.get_reg(rs0) & 0xFFFF
+            val1 = self.get_reg(rs1) & 0xFFFF
             diff = val0 - val1
             cmp_code = 0b01 if val0 < val1 else (0b10 if val0 == val1 else 0b11)
             # Код сравнения фиксируется в битах [5:4] регистра FREG
             self.freg = (self.freg & ~(0b11 << 4)) | (cmp_code << 4)
-            self._update_flags(diff)
+            self._update_sub_flags(val0, val1, diff)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
         # 9: JMP target (1..5 байт: безусловный 32-битный переход)
@@ -580,13 +848,12 @@ class LIM2CPU(BaseCPU):
             self.pc = target & 0xFFFFFFFF
 
         # ----------------------------------------------------------------------
-        # 10: JCR cond, target32 (5 байт: условный переход по результату CMP)
+        # 10: JCR cond, target32 (5 байт: 5 тактов, условный переход по CMP)
         # ----------------------------------------------------------------------
         elif opcode == 0b01010:
             inv = (cfg >> 2) & 1
             expected_cmp = cfg & 0b11
-            target = self.bus.read32(self.pc, little_endian=True) & 0xFFFFFFFF
-            self.pc += 4
+            target = self._fetch32()
             actual_cmp = (self.freg >> 4) & 0b11
             take = (actual_cmp == expected_cmp) if inv == 0 else (actual_cmp != expected_cmp)
             if take:
@@ -617,132 +884,145 @@ class LIM2CPU(BaseCPU):
                 self.pc = target & 0xFFFFFFFF
 
         # ----------------------------------------------------------------------
-        # 13: AND Rd, Rs0, Rs1 (2 байта)
+        # 13: AND Rd, Rs0, Rs1 (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b01101:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            res = self.get_reg(rs0) & self.get_reg(rs1)
-            self.set_reg(rd, res & 0xFFFF)
-            self._update_flags(res)
+            res = (self.get_reg(rs0) & self.get_reg(rs1)) & 0xFFFF
+            self.set_reg(rd, res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 14: OR Rd, Rs0, Rs1 (2 байта)
+        # 14: OR Rd, Rs0, Rs1 (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b01110:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            res = self.get_reg(rs0) | self.get_reg(rs1)
-            self.set_reg(rd, res & 0xFFFF)
-            self._update_flags(res)
+            res = (self.get_reg(rs0) | self.get_reg(rs1)) & 0xFFFF
+            self.set_reg(rd, res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 15: NAND Rd, Rs0, Rs1 (2 байта)
+        # 15: NAND Rd, Rs0, Rs1 (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b01111:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
             res = (~(self.get_reg(rs0) & self.get_reg(rs1))) & 0xFFFF
             self.set_reg(rd, res)
-            self._update_flags(res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 16: NOR Rd, Rs0, Rs1 (2 байта)
+        # 16: NOR Rd, Rs0, Rs1 (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b10000:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
             res = (~(self.get_reg(rs0) | self.get_reg(rs1))) & 0xFFFF
             self.set_reg(rd, res)
-            self._update_flags(res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 17: NOT Target, Source (2 байта)
+        # 17: NOT Target, Source (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b10001:
             target = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             source = (b1 >> 5) & 0x07
             res = (~self.get_reg(source)) & 0xFFFF
             self.set_reg(target, res)
-            self._update_flags(res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 18: XOR Rd, Rs0, Rs1 (2 байта)
+        # 18: XOR Rd, Rs0, Rs1 (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b10010:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
             res = (self.get_reg(rs0) ^ self.get_reg(rs1)) & 0xFFFF
             self.set_reg(rd, res)
-            self._update_flags(res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 19: XNOR Rd, Rs0, Rs1 (2 байта)
+        # 19: XNOR Rd, Rs0, Rs1 (2 байта: 3 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b10011:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
             res = (~(self.get_reg(rs0) ^ self.get_reg(rs1))) & 0xFFFF
             self.set_reg(rd, res)
-            self._update_flags(res)
+            self._update_logic_flags(res)
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 20: INC Rd (1 байт)
+        # 20: INC Rd (1 байт: 2 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b10100:
             rd = cfg & 0x07
-            val = self.get_reg(rd)
+            val = self.get_reg(rd) & 0xFFFF
             res = (val + 1) & 0xFFFF
             self.set_reg(rd, res)
             zf = 1 if res == 0 else 0
             of = 1 if val == 0x7FFF else 0
             self.freg = (self.freg & ~0x05) | (of << 2) | zf
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 21: DEC Rd (1 байт)
+        # 21: DEC Rd (1 байт: 2 такта)
         # ----------------------------------------------------------------------
         elif opcode == 0b10101:
             rd = cfg & 0x07
-            val = self.get_reg(rd)
+            val = self.get_reg(rd) & 0xFFFF
             res = (val - 1) & 0xFFFF
             self.set_reg(rd, res)
             zf = 1 if res == 0 else 0
             of = 1 if val == 0x8000 else 0
             self.freg = (self.freg & ~0x05) | (of << 2) | zf
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 22: PUSH Rs (1 байт)
+        # 22: PUSH Rs (1 байт: 3 такта = 1 выборка + 2 байта BIU записи в стек)
         # ----------------------------------------------------------------------
         elif opcode == 0b10110:
             rs = cfg & 0x07
             val = self.get_reg(rs) & 0xFFFF
-            self.sreg = (self.sreg - 2) & 0xFFFFFFFF
-            self.bus.write16(self.sreg, val, little_endian=True)
+            next_sp = (self.sreg - 2) & 0xFFFFFFFF
+            if not self.can_write_address(next_sp):
+                self._raise_fault(3)  # PROT_FAULT
+            else:
+                self.sreg = next_sp
+                self._biu_write16(self.sreg, val)
 
         # ----------------------------------------------------------------------
-        # 23: POP Rd (1 байт)
+        # 23: POP Rd (1 байт: 3 такта = 1 выборка + 2 байта BIU чтения из стека)
         # ----------------------------------------------------------------------
         elif opcode == 0b10111:
             rd = cfg & 0x07
-            val = self.bus.read16(self.sreg, little_endian=True) & 0xFFFF
+            val = self._biu_read16(self.sreg) & 0xFFFF
             self.sreg = (self.sreg + 2) & 0xFFFFFFFF
             self.set_reg(rd, val)
 
         # ----------------------------------------------------------------------
-        # 24: BSL Rd (1 байт: сдвиг влево на 1 бит)
+        # 24: BSL Rd (1 байт: 2 такта, сдвиг влево на 1 бит)
         # ----------------------------------------------------------------------
         elif opcode == 0b11000:
             rd = cfg & 0x07
@@ -759,9 +1039,10 @@ class LIM2CPU(BaseCPU):
             self.freg = (self.freg & ~(1 << 1)) | (last_displaced << 1)
             zf = 1 if res == 0 else 0
             self.freg = (self.freg & ~0x01) | zf
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 25: BSR Rd (1 байт: сдвиг вправо на 1 бит)
+        # 25: BSR Rd (1 байт: 2 такта, сдвиг вправо на 1 бит)
         # ----------------------------------------------------------------------
         elif opcode == 0b11001:
             rd = cfg & 0x07
@@ -777,24 +1058,23 @@ class LIM2CPU(BaseCPU):
             self.freg = (self.freg & ~(1 << 1)) | (last_displaced << 1)
             zf = 1 if res == 0 else 0
             self.freg = (self.freg & ~0x01) | zf
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 26: MSP (2 или 4 байта: манипуляция квантованными 16-битными системными регистрами)
+        # 26: MSP (2 или 4 байта: 3 или 5 тактов, системные 16-битные ячейки)
         # ----------------------------------------------------------------------
         elif opcode == 0b11010:
             op3 = cfg & 0x07
-            reg_id = self.bus.read8(self.pc)
-            self.pc += 1
+            reg_id = self._fetch8()
 
-            if op3 == 0b001:  # 001: ldr7 (2 байта: SYS_REG[reg_id] = R7)
+            if op3 == 0b001:  # 001: ldr / ldr7 (2 байта: SYS_REG[reg_id] = R7)
                 val16 = self.get_reg(7) & 0xFFFF
                 self.write_sys_cell(reg_id, val16)
-            elif op3 == 0b010:  # 010: str7 (2 байта: R7 = SYS_REG[reg_id])
+            elif op3 == 0b010:  # 010: str / str7 (2 байта: R7 = SYS_REG[reg_id])
                 val16 = self.read_sys_cell(reg_id)
                 self.set_reg(7, val16)
             else:  # 4-байтовые операции с 16-битным immediate (Little-Endian)
-                imm16 = self.bus.read16(self.pc, little_endian=True) & 0xFFFF
-                self.pc += 2
+                imm16 = self._fetch16()
                 if op3 == 0b000:  # 000: ld (SYS_REG[reg_id] = imm16)
                     self.write_sys_cell(reg_id, imm16)
                 elif op3 == 0b011:  # 011: and (SYS_REG[reg_id] &= imm16)
@@ -812,60 +1092,66 @@ class LIM2CPU(BaseCPU):
                 elif op3 == 0b111:  # 111: offb (SYS_REG[reg_id] &= ~imm16)
                     cur = self.read_sys_cell(reg_id)
                     self.write_sys_cell(reg_id, cur & (~imm16 & 0xFFFF))
+            self._step_alu_cycles += 1
 
         # ----------------------------------------------------------------------
-        # 27: MOD Rd, Rs0, Rs1 (2 байта: Rd = Rs0 % Rs1)
+        # 27: MOD Rd, Rs0, Rs1 (2 байта: 18 тактов = 2 выборки + 16 итераций Radix-2)
         # ----------------------------------------------------------------------
         elif opcode == 0b11011:
             rd = cfg & 0x07
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             rs0 = (b1 >> 5) & 0x07
             rs1 = (b1 >> 2) & 0x07
-            val0 = self.get_reg(rs0)
-            val1 = self.get_reg(rs1)
+            val0 = self.get_reg(rs0) & 0xFFFF
+            val1 = self.get_reg(rs1) & 0xFFFF
             self.acca, self.accb = val0, val1
             if val1 == 0:
-                self.freg |= (1 << 3) | 1  # EM=1, ZF=1
-                res = 0
+                self.freg = (self.freg & ~0x07) | (1 << 3) | 1  # EM=1, ZF=1, CF=0, OF=0
+                self.alu_residual = 0
+                self.set_reg(rd, 0)
+                self._step_alu_cycles += 16
+                self._raise_fault(1)  # DIV_ZERO -> ISR Vector 1
             else:
-                res = val0 % val1
-                self._update_flags(res)
-            self.set_reg(rd, res & 0xFFFF)
+                quot, rem, alu_cyc = self._alu_divmod_radix2(val0, val1)
+                self.alu_residual = quot
+                self.set_reg(rd, rem)
+                self._update_divmod_flags(rem)
+                self._step_alu_cycles += alu_cyc
 
         # ----------------------------------------------------------------------
-        # 28: INTR / INT / SWI (2 байта: программное прерывание)
+        # 28: INTR / INT / SWI (2 байта: 6 тактов = 2 выборки + 4 байта стека)
         # ----------------------------------------------------------------------
         elif opcode == 0b11100:
-            b1 = self.bus.read8(self.pc); self.pc += 1
+            b1 = self._fetch8()
             vec = b1 & 0x0F
-            # Сохранение только 32-битного PC в стек SP (SREG):
+            # Сохранение только 32-битного PC в стек SP (SREG) через BIU (4 байта LE):
             self.sreg = (self.sreg - 4) & 0xFFFFFFFF
-            self.bus.write32(self.sreg, self.pc & 0xFFFFFFFF, little_endian=True)
+            self._biu_write32(self.sreg, self.pc & 0xFFFFFFFF)
             self.freg |= (1 << 15)  # INTR = 1
             self.pc = self.vectors[vec] & 0xFFFFFFFF
 
         # ----------------------------------------------------------------------
-        # 29: CALL target (1..5 байт: вызов подпрограммы)
+        # 29: CALL target (1..5 байт: target fetch + 4 байта BIU стека)
         # ----------------------------------------------------------------------
         elif opcode == 0b11101:
             src_mode = cfg & 0b11
             target = self._fetch_jump_target(src_mode)
             ret_addr = self.pc & 0xFFFFFFFF
             self.sreg = (self.sreg - 4) & 0xFFFFFFFF
-            self.bus.write32(self.sreg, ret_addr, little_endian=True)
+            self._biu_write32(self.sreg, ret_addr)
             self.pc = target & 0xFFFFFFFF
 
         # ----------------------------------------------------------------------
-        # 30: RET (1 байт: возврат из подпрограммы)
+        # 30: RET (1 байт: 5 тактов = 1 выборка + 4 байта BIU чтения из стека)
         # ----------------------------------------------------------------------
         elif opcode == 0b11110:
-            ret_addr = self.bus.read32(self.sreg, little_endian=True) & 0xFFFFFFFF
+            ret_addr = self._biu_read32(self.sreg) & 0xFFFFFFFF
             self.sreg = (self.sreg + 4) & 0xFFFFFFFF
             self.pc = ret_addr
             self.freg &= ~(1 << 15)  # сброс бита INTR в FREG
 
         # ----------------------------------------------------------------------
-        # 31: HALT (1 байт: останов)
+        # 31: HALT (1 байт: 1 такт, останов)
         # ----------------------------------------------------------------------
         elif opcode == 0b11111:
             if hasattr(self, "pins"):
@@ -874,66 +1160,85 @@ class LIM2CPU(BaseCPU):
                 self.pins.RD.set(0)
             self.halt()
 
-        # Вычисление аппаратных тактов текущей инструкции и обновление таймеров:
-        cycles = self._calculate_instruction_cycles(opcode, cfg)
-        self._update_timers(cycles=cycles)
+        # Точный детерминированный учет аппаратных тактов текущей инструкции:
+        # total_cycles = BIU byte transfers + internal ALU microcode iterations + RF wait states
+        total_cycles = max(1, self._step_bus_cycles + self._step_alu_cycles + self._step_wait_cycles)
+        self.last_instruction_cycles = total_cycles
+        self.last_wait_cycles = self._step_wait_cycles
+        # BaseCPU.step() уже прибавил 1 базовый такт; доводим self.cycles до точной суммы:
+        self.cycles += max(0, total_cycles - 1)
+        self._update_timers(cycles=total_cycles)
 
     def _calculate_instruction_cycles(self, opcode: int, cfg: int) -> int:
         """
-        Вычисляет число тактов тактового генератора, затраченных на выполнение завершенной инструкции.
-        Определяется сложностью операции, числом обращений к шине и латентностью АЛУ.
+        Возвращает строго детерминированное номинальное число тактов инструкции
+        (без учета внешних RF wait states), согласованное с 8-битным BIU и
+        спецификацией LIM2 Technical Reference Manual Rev 2.1:
+          - NOP (0), HALT (31): 1 такт
+          - INC (20), DEC (21), BSL (24), BSR (25): 2 такта
+          - ADD (1), SUB (2), LRR (7), CMP (8), AND..XNOR (13..19): 3 такта
+          - MUL (3): 10 тактов (2 байта BIU + 8 итераций Radix-4)
+          - DIV (4), MOD (27): 18 тактов (2 байта BIU + 16 итераций Radix-2)
+          - PUSH (22), POP (23): 3 такта (1 выборка + 2 байта стека)
+          - LMR (5) / LRM (6): 3..8 тактов по режиму адресации и размеру DS (.b/.w)
+          - JMP (9), JO (11), JZ (12): 2..9 тактов по режиму адресации
+          - JCR (10): 5 тактов
+          - MSP (26): 3 такта (ldr/str) или 5 тактов (imm16)
+          - INT (28): 6 тактов (2 выборки + 4 байта PC в стек)
+          - CALL (29): 6..13 тактов (адрес перехода + 4 байта PC в стек)
+          - RET (30): 5 тактов (1 выборка + 4 байта PC из стека)
         """
-        import random
-        # 1. NOP и HALT: базовый 1 такт (гарантирует детерминизм в тестах и задержках)
-        if opcode == 0 or opcode == 31:
+        if opcode in (0, 31):  # NOP, HALT
             return 1
-
-        # 2. Быстрые унарные инструкции РОН (1..2 такта):
-        elif opcode in (21, 22):  # INC, DEC
-            return random.randint(1, 2)
-        elif opcode in (23, 24):  # BSL, BSR
-            return random.randint(1, 2)
-        elif opcode in (27, 28):  # PUSH, POP
-            return random.randint(2, 3)
-        elif opcode == 30:  # RET
-            return random.randint(3, 4)
-
-        # 3. Базовая 16-битная арифметика и побитовая логика (2..3 такта):
-        elif opcode in (1, 2, 7, 8, 13, 14, 15, 16, 17, 18, 20):  # ADD, SUB, LRR, CMP, AND, OR, NAND, NOR, XOR, XNOR, NOT
-            return random.randint(2, 3)
-
-        # 4. Многотактовая арифметика:
-        elif opcode == 3:  # MUL (4..6 тактов)
-            return random.randint(4, 6)
-        elif opcode in (4, 19):  # DIV, MOD (6..10 тактов)
-            return random.randint(6, 10)
-
-        # 5. Инструкции обмена с памятью (LMR, LRM):
-        elif opcode in (5, 6):
+        elif opcode in (20, 21, 24, 25):  # INC, DEC, BSL, BSR
+            return 2
+        elif opcode in (1, 2, 7, 8, 13, 14, 15, 16, 17, 18, 19):  # Базовые 2B ALU / LRR / CMP
+            return 3
+        elif opcode == 3:  # MUL (Radix-4: 2 fetch + 8 ALU)
+            return 10
+        elif opcode in (4, 27):  # DIV, MOD (Radix-2: 2 fetch + 16 ALU)
+            return 18
+        elif opcode in (22, 23):  # PUSH, POP
+            return 3
+        elif opcode == 5:  # LMR
+            ds = (cfg >> 2) & 1
             mode = cfg & 0b11
-            if mode == 0:     # Непосредственные данные
-                return random.randint(2, 3)
-            elif mode == 1:   # Прямой 32-битный адрес [ADDR] (шинный цикл + декодирование)
-                return random.randint(4, 6)
-            elif mode == 2:   # Потоковый доступ [PTREG] (с автоинкрементом)
-                return random.randint(2, 4)
-            elif mode == 3:   # Составной указатель [Rh:Rl]
-                return random.randint(3, 5)
-            return random.randint(3, 5)
-
-        # 6. Ветвления и вызовы:
-        elif opcode in (9, 10, 11, 12):  # JMP, JCR, JO, JZ
-            return random.randint(3, 4)
-        elif opcode == 29:  # CALL (сохранение PC и FREG в стек)
-            return random.randint(5, 7)
-        elif opcode == 25:  # INT
-            return random.randint(4, 6)
-
-        # 7. Настройка спецрегистров (MSP):
-        elif opcode == 26:
-            return random.randint(2, 4)
-
-        return random.randint(2, 4)
+            data_bytes = 2 if ds else 1
+            if mode == 0:
+                return 2 + data_bytes  # 3 (.b) / 4 (.w)
+            elif mode == 1:
+                return 6 + data_bytes  # 7 (.b) / 8 (.w)
+            elif mode == 2:
+                return 2 + data_bytes  # 3 (.b) / 4 (.w)
+            else:
+                return 3 + data_bytes  # 4 (.b) / 5 (.w)
+        elif opcode == 6:  # LRM
+            ds = (cfg >> 2) & 1
+            mode = cfg & 0b11
+            data_bytes = 2 if ds else 1
+            if mode == 0:
+                return 2 + 2 * data_bytes  # 4 (.b) / 6 (.w)
+            elif mode == 1:
+                return 6 + data_bytes      # 7 (.b) / 8 (.w)
+            elif mode == 2:
+                return 2 + data_bytes      # 3 (.b) / 4 (.w)
+            return 2
+        elif opcode in (9, 11, 12):  # JMP, JO/JOB/JNO, JZ/JNZ
+            mode = cfg & 0b11
+            return (5, 9, 2, 3)[mode]
+        elif opcode == 10:  # JCR
+            return 5
+        elif opcode == 26:  # MSP
+            op3 = cfg & 0x07
+            return 3 if op3 in (0b001, 0b010) else 5
+        elif opcode == 28:  # INT
+            return 6
+        elif opcode == 29:  # CALL
+            mode = cfg & 0b11
+            return (5, 9, 2, 3)[mode] + 4
+        elif opcode == 30:  # RET
+            return 5
+        return 1
 
     def _update_timers(self, cycles: int = 1):
         """
@@ -1009,8 +1314,40 @@ class LIM2CPU(BaseCPU):
                 if (self.tsr & (1 << 8)) and (self.freg & (1 << 9)) and not (self.freg & (1 << 15)):
                     self.trigger_irq(15)
 
+    def _update_add_flags(self, a: int, b: int, result: int):
+        """Флаги для 16-битного сложения: ZF, беззнаковый CF, знаковый OF (доп. код)."""
+        res16 = result & 0xFFFF
+        zf = 1 if res16 == 0 else 0
+        cf = 1 if result > 0xFFFF else 0
+        of = 1 if (((a ^ res16) & (b ^ res16) & 0x8000) != 0) else 0
+        self.freg = (self.freg & ~0x07) | (of << 2) | (cf << 1) | zf
+
+    def _update_sub_flags(self, a: int, b: int, result: int):
+        """Флаги для 16-битного вычитания/сравнения: ZF, заём CF, знаковый OF (доп. код)."""
+        res16 = result & 0xFFFF
+        zf = 1 if res16 == 0 else 0
+        cf = 1 if a < b else 0
+        of = 1 if (((a ^ b) & (a ^ res16) & 0x8000) != 0) else 0
+        self.freg = (self.freg & ~0x07) | (of << 2) | (cf << 1) | zf
+
+    def _update_mul_flags(self, low16: int, high16: int):
+        """Флаги для 16x16 умножения: ZF (младшее слово == 0), CF/OF (переполнение за 16 бит)."""
+        zf = 1 if (low16 & 0xFFFF) == 0 else 0
+        ovf = 1 if (high16 & 0xFFFF) != 0 else 0
+        self.freg = (self.freg & ~0x07) | (ovf << 2) | (ovf << 1) | zf
+
+    def _update_divmod_flags(self, res16: int):
+        """Флаги для деления и остатка (DIV/MOD): ZF, сброс CF и OF."""
+        zf = 1 if (res16 & 0xFFFF) == 0 else 0
+        self.freg = (self.freg & ~0x07) | zf
+
+    def _update_logic_flags(self, res16: int):
+        """Флаги для побитовой логики (AND/OR/NAND/NOR/NOT/XOR/XNOR): ZF, CF=0, OF=0."""
+        zf = 1 if (res16 & 0xFFFF) == 0 else 0
+        self.freg = (self.freg & ~0x07) | zf
+
     def _update_flags(self, result: int):
-        """Обновляет флаги ZF, CF, OF в регистре FREG."""
+        """Универсальный метод обновления ZF, CF, OF (сохранен для совместимости)."""
         zf = 1 if (result & 0xFFFF) == 0 else 0
         cf = 1 if (result > 0xFFFF or result < 0) else 0
         of = 1 if (result > 32767 or result < -32768) else 0
@@ -1054,12 +1391,26 @@ def main():
     #   0xE2000000 .. 0xE25EEC00 (~6.22 МБ): DISP_FHD_24BPP — 1920x1080 24bpp TrueColor (16M цветов)
     # ==============================================================================
 
+    # Опции командной строки:
+    ram_latency = 0
+    for idx, arg in enumerate(sys.argv):
+        if arg in ("-l", "--latency", "--ram-latency") and idx + 1 < len(sys.argv):
+            try:
+                ram_latency = int(sys.argv[idx + 1], 0)
+            except ValueError:
+                pass
+        elif arg.startswith("--latency=") or arg.startswith("--ram-latency=") or arg.startswith("-l="):
+            try:
+                ram_latency = int(arg.split("=")[1], 0)
+            except ValueError:
+                pass
+
     # 1. Системная память:
     # 2.5 ГБ постоянной памяти (NVM1 / drive.bin)
     bus.attach(RAMDevice(start=0x00000000, end=0x9FFFFFFF, file="drive.bin", persist=True, name="NVM1"))
     # 1.0 ГБ системного ОЗУ (RAM1).
     # Для эмуляции аппаратной задержки отклика памяти задайте latency=N (тактов) и ready_pin="RF":
-    bus.attach(RAMDevice(start=0xA0000000, end=0xDFFFFFFF, latency=0, ready_pin="RF", name="RAM1"))
+    bus.attach(RAMDevice(start=0xA0000000, end=0xDFFFFFFF, latency=ram_latency, ready_pin="RF", name="RAM1"))
 
     # 2. Устройства ввода (Клавиатуры):
     # Версия 1: Обычная опросная MMIO клавиатура:

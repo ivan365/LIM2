@@ -336,6 +336,8 @@ class BaseDevice:
                     else:
                         self.flash([ord(c) for c in data], offset=offset)
 
+    load = load_data
+
     def flash(self, data: Union[List[int], bytes, bytearray], offset: int = 0):
         """Записывает массив байтов в память устройства напрямую (в обход readonly)."""
         for i, val in enumerate(data):
@@ -549,6 +551,233 @@ class RAMDevice(BaseDevice):
             persist=persist,
             default_offset=default_offset
         )
+
+
+class CachedRAMDevice(RAMDevice):
+    """
+    Страничная оперативная память с аппаратным кэшем страниц (Page Cache).
+    
+    При обращении по адресу:
+      - Cache Hit: если адрес попадает в текущую кэшированную страницу:
+          * Данные читаются/пишутся мгновенно (hit_latency, по умолчанию 0 тактов).
+          * Ножка готовности ready_pin ('RF') поднимается в 1 сразу.
+      - Cache Miss: если адрес в другой странице:
+          * Происходит смена страницы (Page Load) с аппаратной задержкой miss_latency (тактов).
+          * На время загрузки страницы ножка RF сбрасывается в 0.
+          * После истечения miss_latency страница загружается в кэш, и RF выставляется в 1.
+    
+    Поддерживаемые параметры:
+      - page_size: размер страницы (по умолчанию 4096 байт; можно задать 64, 256, 1024 и др.)
+      - latency / miss_latency: задержка при кэш-промахе (по умолчанию 3 такта)
+      - hit_latency: задержка при кэш-попадании (по умолчанию 0)
+      - write_policy: "write-through" (по умолчанию) или "write-back"
+      - ready_pin: имя ножки готовности (по умолчанию "RF")
+    """
+    def __init__(
+        self,
+        start: int,
+        end: Optional[int] = None,
+        size: Optional[int] = None,
+        page_size: int = 4096,
+        latency: int = 3,
+        miss_latency: Optional[int] = None,
+        hit_latency: int = 0,
+        write_policy: str = "write-through",
+        ready_pin: str = "RF",
+        name: str = "CACHED_RAM",
+        default_data: Optional[Union[bytes, bytearray, List[int], str]] = None,
+        file: Optional[str] = None,
+        image: Optional[str] = None,
+        persist: bool = False,
+        default_offset: int = 0
+    ):
+        eff_miss = miss_latency if miss_latency is not None else latency
+        super().__init__(
+            start=start,
+            end=end,
+            size=size,
+            name=name,
+            latency=eff_miss,
+            ready_pin=ready_pin,
+            default_data=default_data,
+            file=file,
+            image=image,
+            persist=persist,
+            default_offset=default_offset
+        )
+        self.page_size = max(16, page_size)
+        self.miss_latency = max(0, eff_miss)
+        self.hit_latency = max(0, hit_latency)
+        self.write_policy = write_policy.lower()
+        if self.write_policy not in ("write-through", "write-back"):
+            self.write_policy = "write-through"
+
+        # Состояние страничного кэша:
+        self._cached_page_idx: Optional[int] = None
+        self._cache_data = bytearray(self.page_size)
+        self._dirty: bool = False
+        self.stats = {
+            "hits": 0,
+            "misses": 0,
+            "reads": 0,
+            "writes": 0,
+            "flushes": 0,
+        }
+
+    @property
+    def cache_dirty(self) -> bool:
+        return self._dirty
+
+    @property
+    def cached_page_idx(self) -> Optional[int]:
+        return self._cached_page_idx
+
+    def _flush_cached_page(self):
+        """Сброс "грязной" кэш-страницы в базовую память (для write-back режима)."""
+        if self._cached_page_idx is not None and self._dirty:
+            base_off = self._cached_page_idx * self.page_size
+            for i in range(self.page_size):
+                off = base_off + i
+                if off < self.size:
+                    super().write(off, self._cache_data[i])
+            self._dirty = False
+            self.stats["flushes"] += 1
+
+    def _load_page_to_cache(self, page_idx: int):
+        """Загрузка страницы целиком из базовой памяти в кэш."""
+        self._flush_cached_page()
+        base_off = page_idx * self.page_size
+        for i in range(self.page_size):
+            off = base_off + i
+            self._cache_data[i] = super().read(off) if off < self.size else 0
+        self._cached_page_idx = page_idx
+        self._dirty = False
+
+    def read(self, offset: int) -> int:
+        """Синхронное чтение байта с обновлением кэша."""
+        if not (0 <= offset < self.size):
+            return 0
+        self.stats["reads"] += 1
+        page_idx = offset // self.page_size
+        if self._cached_page_idx == page_idx:
+            self.stats["hits"] += 1
+        else:
+            self.stats["misses"] += 1
+            self._load_page_to_cache(page_idx)
+        return self._cache_data[offset % self.page_size]
+
+    def write(self, offset: int, value: int):
+        """Синхронная запись байта с учетом политики кэширования."""
+        if self.readonly or not (0 <= offset < self.size):
+            return
+        self.stats["writes"] += 1
+        val8 = value & 0xFF
+        page_idx = offset // self.page_size
+        if self._cached_page_idx == page_idx:
+            self.stats["hits"] += 1
+        else:
+            self.stats["misses"] += 1
+            self._load_page_to_cache(page_idx)
+
+        self._cache_data[offset % self.page_size] = val8
+        if self.write_policy == "write-through":
+            super().write(offset, val8)
+        else:
+            self._dirty = True
+
+    def start_read(self, offset: int) -> int:
+        """Чтение с эмуляцией времени доступа кэша / задержки загрузки страницы."""
+        if not (0 <= offset < self.size):
+            return 0
+        self.stats["reads"] += 1
+        page_idx = offset // self.page_size
+        if self._cached_page_idx == page_idx:
+            # Cache Hit!
+            self.stats["hits"] += 1
+            if self.hit_latency > 0:
+                self._wait_counter = self.hit_latency
+                self._pending_op = ("read_hit", offset)
+                if self.bus is not None:
+                    getattr(self.bus.pins, self.ready_pin).set(0)
+                return 0
+            else:
+                self._wait_counter = 0
+                if self.bus is not None:
+                    getattr(self.bus.pins, self.ready_pin).set(1)
+                return self._cache_data[offset % self.page_size]
+        else:
+            # Cache Miss! Загрузка новой страницы в кэш с задержкой miss_latency
+            self.stats["misses"] += 1
+            self._wait_counter = self.miss_latency
+            self._pending_op = ("read_miss", offset, page_idx)
+            if self.bus is not None:
+                getattr(self.bus.pins, self.ready_pin).set(0)
+            return 0
+
+    def start_write(self, offset: int, value: int):
+        """Запись с аппаратной задержкой и управлением ножкой готовности RF."""
+        if self.readonly or not (0 <= offset < self.size):
+            return
+        self.stats["writes"] += 1
+        val8 = value & 0xFF
+        page_idx = offset // self.page_size
+        if self._cached_page_idx == page_idx:
+            # Cache Hit!
+            self.stats["hits"] += 1
+            if self.hit_latency > 0:
+                self._wait_counter = self.hit_latency
+                self._pending_op = ("write_hit", offset, val8)
+                if self.bus is not None:
+                    getattr(self.bus.pins, self.ready_pin).set(0)
+            else:
+                self.write(offset, val8)
+                self._wait_counter = 0
+                if self.bus is not None:
+                    getattr(self.bus.pins, self.ready_pin).set(1)
+        else:
+            # Cache Miss!
+            self.stats["misses"] += 1
+            self._wait_counter = self.miss_latency
+            self._pending_op = ("write_miss", offset, val8, page_idx)
+            if self.bus is not None:
+                getattr(self.bus.pins, self.ready_pin).set(0)
+
+    def on_step(self):
+        """Отсчет тактов задержки кэша и обновление ножки RF."""
+        if self._wait_counter > 0:
+            self._wait_counter -= 1
+            if self._wait_counter == 0:
+                if self._pending_op is not None:
+                    op = self._pending_op[0]
+                    if op == "read_miss":
+                        offset, page_idx = self._pending_op[1], self._pending_op[2]
+                        self._load_page_to_cache(page_idx)
+                    elif op == "write_miss":
+                        offset, val8, page_idx = self._pending_op[1], self._pending_op[2], self._pending_op[3]
+                        self._load_page_to_cache(page_idx)
+                        self._cache_data[offset % self.page_size] = val8
+                        if self.write_policy == "write-through":
+                            super().write(offset, val8)
+                        else:
+                            self._dirty = True
+                    elif op == "write_hit":
+                        offset, val8 = self._pending_op[1], self._pending_op[2]
+                        self._cache_data[offset % self.page_size] = val8
+                        if self.write_policy == "write-through":
+                            super().write(offset, val8)
+                        else:
+                            self._dirty = True
+                    self._pending_op = None
+                if self.bus is not None:
+                    getattr(self.bus.pins, self.ready_pin).set(1)
+
+    def dump(self) -> bytes:
+        self._flush_cached_page()
+        return super().dump()
+
+    def save(self, path: Optional[str] = None) -> Optional[str]:
+        self._flush_cached_page()
+        return super().save(path=path)
 
 
 class ROMDevice(BaseDevice):
@@ -943,4 +1172,7 @@ Keyboard = KeyboardDevice
 PollingKeyboard = KeyboardDevice
 IRQKeyboard = IRQKeyboardDevice
 InterruptKeyboard = IRQKeyboardDevice
+CachedRAM = CachedRAMDevice
+PageCachedRAM = CachedRAMDevice
+CachedMemory = CachedRAMDevice
 

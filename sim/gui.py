@@ -217,6 +217,7 @@ class SimulatorGUI:
         self.bus = getattr(cpu, "bus", None)
 
         self.is_running = False
+        self._run_after_id: Optional[str] = None
         self.initial_speed_ms = initial_speed_ms if initial_speed_ms is not None else 50
         self.run_speed_ms = self.initial_speed_ms
         self.batch_size = 1     # Сколько шагов за один тик таймера
@@ -1239,6 +1240,9 @@ class SimulatorGUI:
         self.update_screen_view()
 
     def _show_screen_subview(self, mode: str):
+        if getattr(self, "_current_screen_subview", None) == mode:
+            return
+        self._current_screen_subview = mode
         for sub in (getattr(self, "subview_empty", None), getattr(self, "subview_text", None), getattr(self, "subview_pixel", None), getattr(self, "subview_uart", None)):
             if sub:
                 sub.pack_forget()
@@ -1579,58 +1583,70 @@ class SimulatorGUI:
 
     def update_registers_view(self):
         focused_widget = self.root.focus_get()
+        if not hasattr(self, "_last_reg_vals"):
+            self._last_reg_vals = {}
 
         # 1. Динамическое обновление всех зарегистрированных регистров (РОН + Системные + PC)
         for rname, ent in getattr(self, "reg_entries", {}).items():
-            dec_lbl, bin_lbl, bits = self.reg_labels[rname]
             val = self.get_cpu_reg(rname)
-            hex_digits = max(2, (bits + 3) // 4)
+            last_val = self._last_reg_vals.get(rname)
 
-            # Если пользователь прямо сейчас печатает в этом поле — не перезаписывать его ввод
-            if focused_widget != ent:
-                curr_txt = ent.get()
-                new_txt = f"0x{val:0{hex_digits}X}"
-                if curr_txt != new_txt:
-                    was_readonly = (str(ent.cget("state")) == "readonly")
-                    if was_readonly:
-                        ent.configure(state="normal")
-                    ent.delete(0, "end")
-                    ent.insert(0, new_txt)
-                    if was_readonly:
-                        ent.configure(state="readonly")
+            if last_val != val:
+                self._last_reg_vals[rname] = val
+                dec_lbl, bin_lbl, bits = self.reg_labels[rname]
+                hex_digits = max(2, (bits + 3) // 4)
 
-            # Десятичное значение (без искусственного срезания)
-            dec_lbl.configure(text=f"DEC: {val}")
+                # Если пользователь прямо сейчас печатает в этом поле — не перезаписывать его ввод
+                if focused_widget != ent:
+                    curr_txt = ent.get()
+                    new_txt = f"0x{val:0{hex_digits}X}"
+                    if curr_txt != new_txt:
+                        was_readonly = (str(ent.cget("state")) == "readonly")
+                        if was_readonly:
+                            ent.configure(state="normal")
+                        ent.delete(0, "end")
+                        ent.insert(0, new_txt)
+                        if was_readonly:
+                            ent.configure(state="readonly")
 
-            # Двоичное значение (по тетрадам)
-            if bin_lbl is not None:
-                b_str = f"{val:0{bits}b}"
-                parts = [b_str[i:i+4] for i in range(0, len(b_str), 4)]
-                bin_lbl.configure(text=" ".join(parts))
+                # Десятичное значение (без искусственного срезания)
+                dec_lbl.configure(text=f"DEC: {val}")
+
+                # Двоичное значение (по тетрадам)
+                if bin_lbl is not None:
+                    b_str = f"{val:0{bits}b}"
+                    parts = [b_str[i:i+4] for i in range(0, len(b_str), 4)]
+                    bin_lbl.configure(text=" ".join(parts))
 
         # 2. Флаги FREG
         freg_val = self.get_cpu_reg("freg")
-        for fname, (b_lbl, bit_pos) in getattr(self, "flag_badges", {}).items():
-            bval = 1 if (freg_val & (1 << bit_pos)) else 0
-            if bval:
-                b_lbl.configure(
-                    text=f"[{fname}: 1]", bg=self.c_green, fg="#11111b",
-                    font=self.font_mono_bold, highlightbackground="#5bb86e"
-                )
-            else:
-                b_lbl.configure(
-                    text=f"[{fname}: 0]", bg="#313244", fg=self.c_fg_muted,
-                    font=self.font_mono_small, highlightbackground="#45475a"
-                )
+        if getattr(self, "_last_freg_val", None) != freg_val:
+            self._last_freg_val = freg_val
+            for fname, (b_lbl, bit_pos) in getattr(self, "flag_badges", {}).items():
+                bval = 1 if (freg_val & (1 << bit_pos)) else 0
+                if bval:
+                    b_lbl.configure(
+                        text=f"[{fname}: 1]", bg=self.c_green, fg="#11111b",
+                        font=self.font_mono_bold, highlightbackground="#5bb86e"
+                    )
+                else:
+                    b_lbl.configure(
+                        text=f"[{fname}: 0]", bg="#313244", fg=self.c_fg_muted,
+                        font=self.font_mono_small, highlightbackground="#45475a"
+                    )
 
         # 3. Ножки процессора / шины
         if self.bus and hasattr(self.bus, "pins"):
+            if not hasattr(self, "_last_pin_vals"):
+                self._last_pin_vals = {}
             for pname, p_lbl in getattr(self, "pin_badges", {}).items():
                 val = int(getattr(self.bus.pins, pname)) if hasattr(self.bus.pins, pname) else 0
-                if val:
-                    p_lbl.configure(text=f"{pname}:1", bg=self.c_green, fg="#11111b", font=self.font_mono_bold)
-                else:
-                    p_lbl.configure(text=f"{pname}:0", bg="#313244", fg=self.c_fg_muted, font=self.font_mono_small)
+                if self._last_pin_vals.get(pname) != val:
+                    self._last_pin_vals[pname] = val
+                    if val:
+                        p_lbl.configure(text=f"{pname}:1", bg=self.c_green, fg="#11111b", font=self.font_mono_bold)
+                    else:
+                        p_lbl.configure(text=f"{pname}:0", bg="#313244", fg=self.c_fg_muted, font=self.font_mono_small)
 
     def update_code_view(self):
         curr_pc = self.cpu.pc
@@ -1937,24 +1953,23 @@ class SimulatorGUI:
 
     def _on_speed_change(self, val):
         spd = int(val)
-        if spd == 0:
-            self.run_speed_ms = 0
-            self.batch_size = 500  # Максимальная скорость
-            self.lbl_speed_val.configure(text="MAX (пакет)")
-        elif spd < 30:
-            self.run_speed_ms = int(300 - spd * 8)
+        if spd <= 5:
+            self.run_speed_ms = 1000
             self.batch_size = 1
-            hz = int(1000 / self.run_speed_ms)
-            self.lbl_speed_val.configure(text=f"{hz} шаг/сек")
-        elif spd < 100:
-            self.run_speed_ms = max(5, int(100 - spd))
+            self.lbl_speed_val.configure(text="1 шаг/сек")
+        elif spd < 50:
+            self.run_speed_ms = int(500 - spd * 9)
             self.batch_size = 1
-            hz = int(1000 / self.run_speed_ms)
+            hz = max(1, int(1000 / self.run_speed_ms))
             self.lbl_speed_val.configure(text=f"{hz} шаг/сек")
+        elif spd < 120:
+            self.run_speed_ms = max(10, int(120 - spd))
+            self.batch_size = max(1, (spd - 40) // 10)
+            self.lbl_speed_val.configure(text=f"~{self.batch_size * 40} шаг/сек")
         else:
             self.run_speed_ms = 1
-            self.batch_size = max(2, (spd - 90) * 5)
-            self.lbl_speed_val.configure(text=f"~{self.batch_size * 50} шаг/сек")
+            self.batch_size = max(50, (spd - 100) * 15)
+            self.lbl_speed_val.configure(text="MAX (пакет)")
 
     # --------------------------------------------------------------------------
     # Логика исполнения процессора (Step, Run, Reset)
@@ -1974,9 +1989,20 @@ class SimulatorGUI:
             self.cpu.step()
         self.update_all()
 
+    def _cancel_run_timer(self):
+        """Отменяет отложенный вызов _run_loop для предотвращения дублирования таймеров."""
+        if getattr(self, "_run_after_id", None) is not None:
+            try:
+                self.root.after_cancel(self._run_after_id)
+            except Exception:
+                pass
+            self._run_after_id = None
+
     def toggle_run(self):
+        self._cancel_run_timer()
         if self.is_running:
             self.is_running = False
+            self.update_all()
             self.update_toolbar_and_status()
             self.lbl_sb_left.configure(text="Исполнение приостановлено пользователем.")
         else:
@@ -1986,7 +2012,8 @@ class SimulatorGUI:
             self.is_running = True
             self.update_toolbar_and_status()
             self.lbl_sb_left.configure(text="Исполнение инструкций...")
-            self._run_loop()
+            # Запускаем через короткую задержку после отпускания кнопки мыши
+            self._run_after_id = self.root.after(10, self._run_loop)
 
     def trigger_irq_click(self):
         """Эмуляция нажатия кнопки аппаратного прерывания IRQ."""
@@ -2004,7 +2031,9 @@ class SimulatorGUI:
             self.lbl_sb_left.configure(text=f"⚡ КНОПКА ПРЕРЫВАНИЯ: Вызван IRQ0! PC перешел на 0x{self.cpu.pc:06X}")
         else:
             self.lbl_sb_left.configure(text="⚡ Ножка IRQ установлена в 1")
-        self.update_all()
+
+        if not self.is_running:
+            self.update_all()
 
     def _toggle_pin(self, pin_name: str):
         if self.bus and hasattr(self.bus, "pins") and hasattr(self.bus.pins, pin_name):
@@ -2014,40 +2043,84 @@ class SimulatorGUI:
             if pin_name == "IRQ" and new_val == 1 and hasattr(self.cpu, "trigger_irq"):
                 self.cpu.trigger_irq(0, force=True)
             self.lbl_sb_left.configure(text=f"Ножка {pin_name} переключена в {new_val}")
-            self.update_all()
+            if not self.is_running:
+                self.update_all()
+            else:
+                # В режиме бега обновляем только визуальный бейдж ножки, не тормозя конвейер
+                if pin_name in getattr(self, "pin_badges", {}):
+                    bg = self.c_accent if new_val else "#313244"
+                    fg = "#11111b" if new_val else self.c_fg_muted
+                    self.pin_badges[pin_name].configure(text=f"{pin_name}:{new_val}", bg=bg, fg=fg)
 
     def _run_loop(self):
+        self._run_after_id = None
         if not self.is_running:
             return
 
+        if not hasattr(self, "root") or not self.root.winfo_exists():
+            self.is_running = False
+            return
+
         bps = getattr(self.cpu, "breakpoints", set())
-        for _ in range(self.batch_size):
-            if self.cpu.is_halted:
-                self.is_running = False
-                break
-            if self.cpu.pc in bps and self.cpu.step_count > 0:
-                self.is_running = False
-                self.lbl_sb_left.configure(text=f"Точка останова достигнута на PC = 0x{self.cpu.pc:06X}")
-                break
 
-            self.cpu.step()
+        # Режим низкой скорости (шаг реже 50 мс): строго по одному шагу
+        if self.run_speed_ms >= 50:
+            if not self.cpu.is_halted:
+                if self.cpu.pc in bps and self.cpu.step_count > 0:
+                    self.is_running = False
+                    self.lbl_sb_left.configure(text=f"Точка останова достигнута на PC = 0x{self.cpu.pc:06X}")
+                else:
+                    self.cpu.step()
+            else:
+                self.is_running = False
+            delay = self.run_speed_ms
+        else:
+            # Режим высокой скорости: пакетное исполнение с жестким лимитом времени (до 5 мс на кадр).
+            # Это гарантирует, что 80% времени каждого кадра поток Tkinter полностью свободен
+            # и мгновенно обрабатывает клики мыши, переключение комбобоксов, ножек и паузу.
+            t_start = time.perf_counter()
+            target_steps = self.batch_size if self.run_speed_ms > 0 else 1000
+            steps_done = 0
 
-        # Обновление экрана в реальном времени:
-        # При непрерывном беге (run) обновляем графику не чаще 30 FPS (каждые 33 мс),
-        # чтобы процессор не захлебывался в перерисовке GUI
+            while steps_done < target_steps:
+                if self.cpu.is_halted:
+                    self.is_running = False
+                    break
+                if self.cpu.pc in bps and self.cpu.step_count > 0:
+                    self.is_running = False
+                    self.lbl_sb_left.configure(text=f"Точка останова достигнута на PC = 0x{self.cpu.pc:06X}")
+                    break
+
+                self.cpu.step()
+                steps_done += 1
+
+                # Проверяем бюджет времени каждые 20 шагов: отдаем управление GUI, если прошло > 5 мс
+                if steps_done % 20 == 0 and (time.perf_counter() - t_start) >= 0.005:
+                    break
+
+            # Задержка между кадрами 25 мс (~40 FPS) для идеального баланса скорости и отзывчивости UI
+            delay = 25
+
+        # Обновление экрана в реальном времени (не чаще 30 FPS / раз в 33 мс)
         now = time.time()
         if (now - getattr(self, "_last_gui_update", 0.0)) >= 0.033:
-            self.update_all()
+            try:
+                self.update_all()
+            except Exception:
+                pass
             self._last_gui_update = now
 
         if self.is_running:
-            delay = max(1, self.run_speed_ms)
-            self.root.after(delay, self._run_loop)
+            self._run_after_id = self.root.after(delay, self._run_loop)
         else:
-            self.update_all()
-            self.update_toolbar_and_status()
+            try:
+                self.update_all()
+                self.update_toolbar_and_status()
+            except Exception:
+                pass
 
     def reset_cpu(self):
+        self._cancel_run_timer()
         self.is_running = False
         if hasattr(self.cpu, "reset"):
             self.cpu.reset()
@@ -2055,6 +2128,7 @@ class SimulatorGUI:
         self.update_all()
 
     def on_close(self):
+        self._cancel_run_timer()
         self.is_running = False
         if self.bus and hasattr(self.bus, "save_persistent_devices"):
             saved = self.bus.save_persistent_devices()

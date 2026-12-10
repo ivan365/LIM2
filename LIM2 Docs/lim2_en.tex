@@ -456,11 +456,11 @@
 
 \begin{archcallout}[title={Key Architectural Characteristics of LIM2}]
 \begin{itemize}
-    \item \textbf{8-Bit External Data Bus (\(D_0..D_7\)):} Provides direct connection to a broad range of widely available Static RAM (SRAM), ROM (EEPROM/Flash), and standard peripherals. Word and pointer assembly is handled transparently by the interface controller.
+    \item \textbf{8-Bit External Data Bus (\(D_0..D_7\)) with Multi-Byte BIU:} Provides direct connection to a broad range of widely available Static RAM (SRAM), ROM (EEPROM/Flash), and standard peripherals. Because internal words are 16-bit and addresses/pointers are 32-bit, the Bus Interface Unit (BIU) transparently serializes transfers into \textbf{1, 2, or 4 consecutive byte read/write cycles} (Little-Endian), applying per-cycle \texttt{RF} wait-state hold whenever \(\texttt{DWR}=0\).
     \item \textbf{32-Bit Linear Address Bus (\(A_0..A_{31}\)):} Direct physical address space of up to 4~GB without segmentation or page-table translation overhead.
     \item \textbf{Absolute Programmer Control:} The processor hardware never performs covert background context switching, never injects hidden constants, and enforces no implicit interrupts. The CPU executes exactly and only what is explicitly programmed.
     \item \textbf{Implementation-Defined Clocking:} Operational frequencies and timing parameters are selected upon core implementation and depend on circuit topology, silicon process, and external circuitry.
-    \item \textbf{Peripheral Synchronization:} When wait-state monitoring is enabled, the processor holds the current micro-operation until the \texttt{RF} line asserts High. This naturally accommodates external device latencies without constraining the core clock.
+    \item \textbf{Peripheral Synchronization:} When wait-state monitoring is enabled (\(\texttt{DWR}=0\)), the BIU holds the active bus phase and pauses microcode execution on each byte cycle until the \texttt{RF} line asserts High. This naturally accommodates external device latencies without constraining the core clock.
 \end{itemize}
 \end{archcallout}
 
@@ -507,7 +507,249 @@ Instruction execution is strictly sequential: the next instruction is not fetche
 \end{figure}
 
 % ==============================================================================
-% SECTION 3: REGISTER MODEL
+% SECTION 3: INTERNAL CORE MICROARCHITECTURE & HYBRID CONTROL UNIT
+% ==============================================================================
+\clearpage
+\section{Internal Core Microarchitecture and Hybrid Control Unit}
+
+To combine the code density and flexibility of a variable-length (1--6 byte) instruction set over an 8-bit external data bus with the high clock frequency ($F_{\max}$) and compact silicon area of a hardwired RISC core, the LIM2 processor implements a \textbf{Hybrid Microcode Control Architecture}: \emph{microcoded instruction assembly and sequencing} paired with \emph{hardwired autonomous execution engines}.
+
+\subsection{Architectural Partitioning: Four Physical Hardware Domains}
+
+Instead of routing every arithmetic iteration and bus beat through a slow monolithic microcode interpreter — or encoding 40--60 tangled finite-state-machine states for variable-length CISC fetching — the LIM2 core partitions internal control into \textbf{four cooperating physical hardware domains} synchronized to the master clock:
+
+\begin{archcallout}[title={Four-Domain Physical Organization of the LIM2 Core}]
+\begin{enumerate}[leftmargin=1.4em,itemsep=2.5pt]
+    \item \textbf{Microcode Control Unit (MCU — Instruction Assembly \& Sequencing):}
+    Holds the instruction assembly latches (\texttt{IR0}, \texttt{IR1}, \texttt{MAR/IMM32}), a combinational \textbf{Zero-Bubble Dispatch LUT}, a 6-bit microprogram counter (\texttt{uPC}), and a compact \textbf{64$\times$32-bit Horizontal Microcode ROM (\texttt{uROM}, 256 bytes total)}. The MCU governs variable-length operand fetching, PC advancement, stack framing, system-cell routing, and interrupt/trap entry without decoding individual ALU opcodes.
+    \item \textbf{Autonomous Bus Interface Unit (BIU — Hardwired 4-State FSM):}
+    Directly drives the external pins (\texttt{A0--A31}, \texttt{D0--D7}, \texttt{RD}, \texttt{WD}) and monitors \texttt{RF}. When commanded by a single micro-instruction (e.g., ``fetch 4-byte address'' or ``write 2-byte word''), the BIU autonomously serializes 1, 2, or 4 consecutive Little-Endian byte beats, applies per-byte \texttt{RF} wait-state stalls (\texttt{DWR=0} or \texttt{WWR=1} outside RAM), and asserts \texttt{biu\_done} upon completion.
+    \item \textbf{Hardwired Single-Cycle Execution Datapath (ALU, Shifter, CMP, Bypass, PZC):}
+    Reads \texttt{IR0[7:3]} (\texttt{OPCODE}) directly from the instruction register rather than via microcode sub-opcodes. One single microcode step executes all 11 two-byte ALU/logic/compare/copy instructions (\texttt{ADD}, \texttt{SUB}, \texttt{AND}--\texttt{XNOR}, \texttt{NOT}, \texttt{CMP}, \texttt{LRR}), while the hardwired Privilege Zone Controller (\texttt{PZC}) continuously evaluates all 7 privilege windows (\texttt{PV0--PV13}) and RAM bounds (\texttt{PV14--PV15}) in parallel.
+    \item \textbf{Autonomous Iterative Multiply/Divide Unit (MDU — Max-$F_{\max}$ Hardwired FSM):}
+    Triggered by a single microcode pulse (\texttt{MDU\_START}), the MDU executes \textbf{8 iterative Radix-4 cycles} for \texttt{MUL} or \textbf{16 iterative Radix-2 shift-and-subtract cycles} for \texttt{DIV}/\texttt{MOD} using its own 4-bit counter while keeping the BIU idle. Upon finishing (or detecting \texttt{divisor == 0}), it asserts \texttt{mdu\_done} (or \texttt{div\_zero\_trap}), latches \texttt{ALU\_RESIDUAL}, and releases \texttt{uPC}.
+\end{enumerate}
+\end{archcallout}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+    font=\sffamily\scriptsize,
+    node distance=6mm and 8mm,
+    block/.style={draw=limslate, fill=limpaper, rounded corners=3pt, line width=0.9pt, align=center, inner sep=5pt, drop shadow={opacity=0.14, shadow xshift=1pt, shadow yshift=-1pt}},
+    darkblock/.style={draw=limslate, fill=limdark, text=limwhite, rounded corners=3pt, line width=1pt, align=center, inner sep=5pt, drop shadow={opacity=0.22, shadow xshift=1pt, shadow yshift=-1pt}},
+    accentblock/.style={draw=limorangeaccent, fill=limorangelight, text=limslate, rounded corners=3pt, line width=1pt, align=center, inner sep=5pt, drop shadow={opacity=0.14, shadow xshift=1pt, shadow yshift=-1pt}},
+    arr/.style={-{Stealth[length=2.2mm,width=1.6mm]}, line width=0.9pt, draw=limslate},
+    orange_arr/.style={-{Stealth[length=2.2mm,width=1.6mm]}, line width=1.0pt, draw=limorangeaccent},
+    stall_arr/.style={-{Stealth[length=2mm,width=1.5mm]}, line width=0.85pt, draw=limred, dashed}
+]
+    % Top row: MCU Sequencer
+    \node[accentblock, minimum width=24mm, minimum height=11mm] (ir0) {\textbf{IR0 [7:0]}\\{\tiny OPCODE[7:3] \textbar\ CFG[2:0]}};
+    \node[block, right=7mm of ir0, minimum width=27mm, minimum height=11mm] (lut) {\textbf{Dispatch LUT}\\{\tiny 8b $\rightarrow$ 6b (0-bubble)}};
+    \node[darkblock, right=7mm of lut, minimum width=22mm, minimum height=11mm] (upc) {\textbf{uPC [5:0]}\\{\tiny Stall-Gated}};
+    \node[darkblock, right=7mm of upc, minimum width=36mm, minimum height=11mm] (urom) {\textbf{Horizontal uROM}\\{\tiny 64 $\times$ 32-bit (256 B)}};
+
+    % Middle row: IR1 + Hardwired Engines
+    \node[block, below=12mm of ir0, minimum width=24mm, minimum height=12mm] (ir1) {\textbf{IR1 / MAR}\\{\tiny Rs0, Rs1, REG\_ID}\\{\tiny 32-bit IMM/ADDR}};
+    \node[block, below=12mm of lut, minimum width=30mm, minimum height=12mm] (alu) {\textbf{Hardwired ALU}\\{\tiny Direct IR0[7:3] Decode}\\{\tiny Shifter \textbar\ CMP \textbar\ PZC}};
+    \node[accentblock, below=12mm of upc, minimum width=28mm, minimum height=12mm] (mdu) {\textbf{Autonomous MDU}\\{\tiny Radix-4 MUL (8 cyc)}\\{\tiny Radix-2 DIV/MOD (16 cyc)}};
+    \node[accentblock, below=12mm of urom, minimum width=36mm, minimum height=12mm] (biu) {\textbf{Autonomous BIU FSM}\\{\tiny 1/2/4-Byte LE Engine}\\{\tiny D0--D7, A0--A31, RF Wait}};
+
+    % Bottom row: Register File & External Pins
+    \node[block, below=9mm of $(ir1.south)!0.5!(alu.south)$, minimum width=62mm, minimum height=9mm] (regfile) {\textbf{Register File (R0--R7, ACCA/B, RESID, PC, SP, PT, FREG, IVT/PZV)}};
+    \node[darkblock, below=9mm of biu, minimum width=36mm, minimum height=9mm] (pins) {\textbf{External Bus Pins}\\{\tiny A0--A31 \textbar\ D0--D7 \textbar\ RD/WD \textbar\ RF}};
+
+    % Arrows: Top sequencer flow
+    \draw[orange_arr] (ir0.east) -- (lut.west);
+    \draw[orange_arr] (lut.east) -- (upc.west);
+    \draw[orange_arr] (upc.east) -- (urom.west);
+
+    % Direct opcode path from IR0 to ALU and MDU
+    \draw[arr] (ir0.south) -- (ir1.north);
+    \draw[arr] ($(ir0.south)+(4mm,0)$) |- ($(alu.north)+(0,3.5mm)$) -- (alu.north);
+
+    % Horizontal uROM control bus down to engines
+    \draw[orange_arr] (urom.south) -- node[right, font=\tiny\bfseries, text=limorangeaccent]{biu\_cmd} (biu.north);
+    \draw[orange_arr] ($(urom.south)+(-6mm,0)$) |- ($(mdu.north)+(0,4.5mm)$) -- node[right, font=\tiny\bfseries, text=limorangeaccent]{mdu\_start} (mdu.north);
+    \draw[orange_arr] ($(urom.south)+(-12mm,0)$) |- ($(alu.north)+(4mm,5.5mm)$) -- ($(alu.north)+(4mm,0)$);
+
+    % Stall feedback from BIU and MDU back to uPC
+    \draw[stall_arr] (mdu.north west) -- ++(-2mm,4mm) -| node[pos=0.25, left, font=\tiny\bfseries, text=limred]{u\_stall} ($(upc.south)+(-4mm,0)$);
+    \draw[stall_arr] (biu.west) -- ++(-2.5mm,0) |- ($(upc.south)+(4mm,-4.5mm)$) -- ($(upc.south)+(4mm,0)$);
+
+    % Data paths to Regfile and External Bus
+    \draw[arr] (biu.south) -- (pins.north);
+    \draw[arr] (pins.north) -- (biu.south);
+    \draw[arr] (alu.south) -- (alu.south |- regfile.north);
+    \draw[arr] (mdu.south) |- (regfile.east);
+    \draw[arr] (biu.south west) -- ++(-2mm,-3.5mm) -| ($(regfile.north)+(18mm,0)$);
+    \draw[arr] (ir1.south) -- (ir1.south |- regfile.north);
+\end{tikzpicture}
+\caption{\textbf{LIM2 Hybrid Control Unit Block Diagram:} Zero-bubble dispatch from \texttt{IR0} drives a compact 64$\times$32-bit horizontal \texttt{uROM}. Hardwired \texttt{BIU} and \texttt{MDU} sub-engines stall \texttt{uPC} automatically during multi-byte bus cycles, \texttt{RF} waits, and iterative 8/16-cycle arithmetic loops.}
+\label{fig:lim2_cu}
+\end{figure}
+
+\subsection{First-Byte Self-Describing Decode and Zero-Bubble Dispatch}
+
+A defining structural property of the LIM2 ISA is that \textbf{Byte 0 alone (\texttt{IR0[7:0] = \{OPCODE[7:3], CFG[2:0]\}}) uniquely determines the instruction length and operand assembly sequence for all 32 opcodes}. No instruction in the base ISA requires inspecting Byte 1 to decide how many additional bytes must be fetched from memory:
+\begin{itemize}[leftmargin=10pt,itemsep=1.5pt]
+    \item \textbf{Single-Cycle Combinational Dispatch:} On the clock cycle when the BIU completes \texttt{FETCH\_B0}, incoming byte \texttt{D0--D7} is simultaneously latched into \texttt{IR0} and fed through the combinational \textbf{Dispatch LUT} (an 8-bit to 6-bit PLA occupying 2--3 logic levels). On the very next rising clock edge, \texttt{uPC} already holds the entry address of the instruction's microprogram template — eliminating any ``decode bubble'' cycle.
+    \item \textbf{Template Sharing Across Opcodes:} Rather than storing 32 duplicated routines, instructions with identical operand geometry share a single microcode template while the hardwired ALU/MDU reads \texttt{IR0[7:3]} directly. Consequently, the entire LIM2 ISA compiles into \textbf{under 50 micro-instructions}, fitting cleanly inside a single 64-entry \texttt{uROM}.
+    \item \textbf{Secondary-Byte Branch Hook (\texttt{U\_BR\_IR1}):} For future ISA extensions whose operand count or sub-operation depends on \texttt{IR1}, bit 28 of the micro-instruction (\texttt{U\_BR\_IR1}) enables a micro-branch that inspects \texttt{IR1} after \texttt{FETCH\_B1} and redirects \texttt{uPC} without altering the base sequencer.
+\end{itemize}
+
+\subsection{Horizontal 32-Bit Micro-Instruction Format (\texttt{uROM})}
+
+To prevent microcode decoding from becoming a frequency bottleneck, LIM2 uses a \textbf{horizontal 32-bit micro-instruction word} (\texttt{uWORD[31:0]}). Each bit field directly drives internal multiplexer selectors, write-enable strobes, or sub-engine command ports with zero secondary decoding delay:
+
+\vspace{2mm}
+\noindent
+\begin{minipage}{\textwidth}
+\centering
+\begin{bytefield}[bitwidth=1.08em, endianness=big]{32}
+    \bitheader{31,30,29,28,27,24,23,22,21,20,19,17,16,15,14,13,12,11,10,9,8,7,6,5,0} \\
+    \bitbox{1}{\fontsize{3.8}{4.5}\selectfont\textbf{END}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{W\_B}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{W\_M}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{BR1}} &
+    \bitbox{4}{\fontsize{4.8}{5.5}\selectfont\textbf{BIU\_CMD}} &
+    \bitbox{2}{\fontsize{4.2}{5.0}\selectfont\textbf{ASEL}} &
+    \bitbox{2}{\fontsize{4.2}{5.0}\selectfont\textbf{EXEC}} &
+    \bitbox{3}{\fontsize{4.5}{5.2}\selectfont\textbf{WB\_SEL}} &
+    \bitbox{2}{\fontsize{4.2}{5.0}\selectfont\textbf{SSEL}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{FWE}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{RCL}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{AIP}} &
+    \bitbox{2}{\fontsize{4.2}{5.0}\selectfont\textbf{SPOP}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{INT}} &
+    \bitbox{1}{\fontsize{3.6}{4.5}\selectfont\textbf{HLT}} &
+    \bitbox{2}{\fontsize{4.2}{5.0}\selectfont\textbf{NXT}} &
+    \bitbox{6}{\fontsize{4.8}{5.5}\selectfont\textbf{uNEXT\_ADDR}}
+\end{bytefield}
+\end{minipage}
+\vspace{2.5mm}
+
+\noindent\textbf{Table 3.1: Horizontal 32-Bit Micro-Instruction Control Word (\texttt{uWORD[31:0]})}
+\par\vspace{1.2mm}\noindent
+{\footnotesize
+\renewcommand{\arraystretch}{0.95}
+\begin{tabularx}{\textwidth}{@{} c l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{Bits}} & \textcolor{white}{\textbf{Field}} & \textcolor{white}{\textbf{Direct Hardware Control Function}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+\texttt{31} & \textbf{\texttt{U\_END}} & Retires current instruction: decrements Timer 4 quantum, evaluates atomic IRQ/fault entry, and resets \texttt{uPC $\leftarrow$ 0x00} (\texttt{FETCH\_B0}). \\
+\texttt{30} & \textbf{\texttt{WAIT\_BIU}} & Asserts \texttt{u\_stall} (freezes \texttt{uPC}) while \texttt{biu\_done == 0} (covers 1/2/4-byte serialization and per-byte \texttt{RF} wait states). \\
+\texttt{29} & \textbf{\texttt{WAIT\_MDU}} & Asserts \texttt{u\_stall} while \texttt{mdu\_done == 0} (covers 8-cycle Radix-4 \texttt{MUL} and 16-cycle Radix-2 \texttt{DIV}/\texttt{MOD} loops). \\
+\texttt{28} & \textbf{\texttt{U\_BR\_IR1}} & Enables optional secondary-byte micro-branching based on \texttt{IR1} for future multi-byte opcode extensions. \\
+\texttt{27:24} & \textbf{\texttt{BIU\_CMD}} & Dispatches hardwired BIU transfer: \texttt{0}=Idle, \texttt{1}=Fetch \texttt{IR0} (1B), \texttt{2}=Fetch \texttt{IR1} (1B), \texttt{3}=Fetch \texttt{IMM8}, \texttt{4}=Fetch \texttt{IMM16}, \texttt{5}=Fetch \texttt{ADDR32}, \texttt{6}=Read Data (\texttt{DS}), \texttt{7}=Write Data (\texttt{DS}, PZC/WWR checked), \texttt{8}=Read32 Indirect, \texttt{9--12}=Stack Push/Pop (16b/32b). \\
+\texttt{23:22} & \textbf{\texttt{ADDR\_SEL}} & Effective address MUX driving BIU: \texttt{00}=\texttt{PC}, \texttt{01}=\texttt{MAR/IMM32}, \texttt{10}=\texttt{PTREG}, \texttt{11}=\texttt{SP} (or \texttt{\{Rh,Rl\}} on \texttt{LMR} Mode 3). \\
+\texttt{21:20} & \textbf{\texttt{EXEC\_OP}} & Functional engine strobe: \texttt{00}=None, \texttt{01}=Hardwired ALU/Shifter/CMP (decoded from \texttt{IR0[7:3]}), \texttt{10}=Start MDU (\texttt{MUL}/\texttt{DIV}/\texttt{MOD}), \texttt{11}=System Cell \texttt{MSP} op (\texttt{IR0[2:0]} on Cell \texttt{IR1}). \\
+\texttt{19:17} & \textbf{\texttt{WB\_SEL}} & Write-back destination: \texttt{0}=None, \texttt{1}=\texttt{GPR[IR0[2:0]]}, \texttt{2}=\texttt{GPR[IR1[7:5]]}, \texttt{3}=\texttt{R7}, \texttt{4}=\texttt{PC} (uncond), \texttt{5}=\texttt{PC} (if \texttt{branch\_taken}), \texttt{6}=\texttt{SYS[IR1]}, \texttt{7}=\texttt{PC $\leftarrow$ IVT[vec]}. \\
+\texttt{16:15} & \textbf{\texttt{SRC\_SEL}} & Result bus source MUX: \texttt{00}=\texttt{ALU/MDU\_OUT}, \texttt{01}=\texttt{BIU\_DATA}, \texttt{10}=\texttt{GPR\_BYPASS}, \texttt{11}=\texttt{SYS\_CELL / IMM}. \\
+\texttt{14} & \textbf{\texttt{FLAG\_WE}} & Commits computed \texttt{ZF}, \texttt{CF}, \texttt{OF}, \texttt{CMP}, \texttt{DBIT}, or \texttt{EM} flags into \texttt{FREG}. \\
+\texttt{13} & \textbf{\texttt{RESID\_CLR}} & Clears internal 16-bit \texttt{ALU\_RESIDUAL} latch to \texttt{0x0000} (executed by \texttt{NOP}). \\
+\texttt{12} & \textbf{\texttt{PT\_AIP}} & Triggers \texttt{PTREG $\leftarrow$ PTREG + (DS ? 2 : 1)} if and only if \texttt{FREG.AIP == 1}. \\
+\texttt{11:10} & \textbf{\texttt{SP\_OP}} & Dedicated 32-bit stack pointer update: \texttt{00}=Hold, \texttt{01}=\texttt{SP$-$2}, \texttt{10}=\texttt{SP$+$2}, \texttt{11}=\texttt{SP$\mp$4}. \\
+\texttt{9} & \textbf{\texttt{INTR\_CTL}} & Sets \texttt{FREG.INTR $\leftarrow$ 1} on \texttt{INT}/trap entry or clears \texttt{FREG.INTR $\leftarrow$ 0} on \texttt{RET}. \\
+\texttt{8} & \textbf{\texttt{HALT\_REQ}} & Drives external \texttt{HALT=1} and halts instruction fetch until \texttt{IRQ}/\texttt{RDI}/\texttt{RESET}. \\
+\texttt{7:6} & \textbf{\texttt{NEXT\_MODE}} & Next-\texttt{uPC} selector: \texttt{00}=\texttt{uPC+1}, \texttt{01}=\texttt{Dispatch\_LUT(IR0)}, \texttt{10}=\texttt{uNEXT\_ADDR}, \texttt{11}=\texttt{Trap\_Seq}. \\
+\texttt{5:0} & \textbf{\texttt{uNEXT\_ADDR}} & Explicit 6-bit branch target in \texttt{uROM} (0--63) for shared tail routines and exception handlers. \\
+\bottomrule
+\end{tabularx}
+}
+
+\subsection{Shared Microcode Template Map (All 32 Opcodes in 64 Words)}
+
+Because the hardwired ALU and MDU decode \texttt{IR0[7:3]} directly and the BIU handles 1/2/4-byte serialization autonomously, all 32 opcodes collapse into \textbf{17 compact templates} inside the 64-word \texttt{uROM}:
+
+\vspace{1.2mm}
+\noindent\textbf{Table 3.2: Complete Dispatch LUT Template Mapping and Deterministic Cycle Budget}
+\par\vspace{1.2mm}\noindent
+{\footnotesize
+\renewcommand{\arraystretch}{0.95}
+\begin{tabularx}{\textwidth}{@{} l l l c >{\raggedright\arraybackslash}X @{}}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{Template}} & \textcolor{white}{\textbf{Mapped Opcodes (IR0)}} & \textcolor{white}{\textbf{Length}} & \textcolor{white}{\textbf{Cycles}} & \textcolor{white}{\textbf{Microcode Sequence (After \texttt{FETCH\_B0} + 0-Bubble Dispatch)}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+\textbf{\texttt{T\_NOP}} & \texttt{NOP} (0) & 1 B & 1 & \texttt{RESID\_CLR, U\_END} (executes in fetch-retire beat) \\
+\textbf{\texttt{T\_HALT}} & \texttt{HALT} (31) & 1 B & 1 & \texttt{HALT\_REQ, U\_END} \\
+\textbf{\texttt{T\_UNARY}} & \texttt{INC, DEC, BSL, BSR} (20,21,24,25) & 1 B & 2 & \texttt{ALU\_OP(IR0) $\rightarrow$ GPR[Rd], FLAG\_WE, U\_END} \\
+\textbf{\texttt{T\_ALU2B}} & \texttt{ADD, SUB, LRR, CMP, AND..XNOR} & 2 B & 3 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{ALU\_OP(IR0) $\rightarrow$ GPR[Rd], FLAG\_WE, U\_END} \\
+\textbf{\texttt{T\_MUL}} & \texttt{MUL} (3) & 2 B & 10 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{MDU\_START + WAIT\_MDU(8 cyc)} $\rightarrow$ \texttt{WB, U\_END} \\
+\textbf{\texttt{T\_DIVMOD}} & \texttt{DIV} (4), \texttt{MOD} (27) & 2 B & 18 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{MDU\_START + WAIT\_MDU(16 cyc)} $\rightarrow$ \texttt{WB} (or \texttt{TRAP1}) \\
+\textbf{\texttt{T\_PUSH}} & \texttt{PUSH} (22) & 1 B & 3 & \texttt{SP-=2, BIU\_PUSH16(SP, Rs) + WAIT\_BIU(2B), U\_END} \\
+\textbf{\texttt{T\_POP}} & \texttt{POP} (23) & 1 B & 3 & \texttt{BIU\_POP16(SP) + WAIT\_BIU(2B) $\rightarrow$ Rd, SP+=2, U\_END} \\
+\textbf{\texttt{T\_LMR\_M0}} & \texttt{LMR} Mode 0 (imm \texttt{.b/.w}) & 3--4 B & 3--4 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{FETCH\_IMM(DS) $\rightarrow$ GPR[IR1], U\_END} \\
+\textbf{\texttt{T\_LMR\_M1}} & \texttt{LMR} Mode 1 (\texttt{[ADDR]}) & 6 B & 7--8 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{FETCH\_ADDR32} $\rightarrow$ \texttt{BIU\_RD(MAR,DS) $\rightarrow$ GPR, U\_END} \\
+\textbf{\texttt{T\_LMR\_M2}} & \texttt{LMR} Mode 2 (\texttt{[PTREG]}) & 2 B & 3--4 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{BIU\_RD(PT,DS) $\rightarrow$ GPR, PT\_AIP, U\_END} \\
+\textbf{\texttt{T\_LMR\_M3}} & \texttt{LMR} Mode 3 (\texttt{[Rh:Rl]}) & 2 B & 4--5 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{MAR$\leftarrow$\{Rh,Rl\}} $\rightarrow$ \texttt{BIU\_RD(MAR,DS) $\rightarrow$ Rh, U\_END} \\
+\textbf{\texttt{T\_LRM\_M0..2}} & \texttt{LRM} Modes 0, 1, 2 (\texttt{.b/.w}) & 2--6 B & 3--8 & Fetch \texttt{B1} (+ \texttt{IMM}/\texttt{ADDR32}) $\rightarrow$ \texttt{PZC\_CHK + BIU\_WR(DS,WWR), PT\_AIP} \\
+\textbf{\texttt{T\_MSP\_REG}} & \texttt{MSP.ldr/str} (26, \texttt{sub=1,2}) & 2 B & 3 & \texttt{FETCH\_B1(REG\_ID)} $\rightarrow$ \texttt{SYS[IR1] $\leftrightarrow$ R7 (PZC check), U\_END} \\
+\textbf{\texttt{T\_MSP\_IMM}} & \texttt{MSP.ld/and/or/xor/onb/offb} & 4 B & 5 & \texttt{FETCH\_B1} $\rightarrow$ \texttt{FETCH\_IMM16} $\rightarrow$ \texttt{SYS\_OP(IR0[2:0]), U\_END} \\
+\textbf{\texttt{T\_BRANCH}} & \texttt{JMP, JCR, JO/JNO, JZ/JNZ} & 1--5 B & 2--9 & Target fetch (0/1/4B + opt. 4B indirect) $\rightarrow$ \texttt{PC $\leftarrow$ MAR (if cond)} \\
+\textbf{\texttt{T\_CALL/INT/RET}} & \texttt{CALL} (29), \texttt{INT} (28), \texttt{RET} (30) & 1--5 B & 5--13 & Target/vec fetch + \texttt{BIU\_STACK32\_PC(4B)} + \texttt{INTR\_CTL, U\_END} \\
+\bottomrule
+\end{tabularx}
+}
+
+\subsection{Cycle-by-Cycle Execution Walkthrough in Silicon}
+
+To illustrate how the four hardware domains interlock on real clock edges (assuming zero external \texttt{RF} wait states), consider four representative instructions:
+
+\begin{archcallout}[title={Exact Clock-by-Clock Microarchitectural Traces}]
+\begin{enumerate}[leftmargin=1.4em,itemsep=3pt]
+    \item \textbf{\texttt{ADD R0, R1, R2} (2 bytes, 3 deterministic cycles):}
+    \begin{itemize}[leftmargin=1.2em,itemsep=0.5pt]
+        \item \textbf{Cycle 1 (\texttt{FETCH\_B0}):} BIU reads \texttt{MEM[PC]} into \texttt{IR0} (\texttt{0x08}), \texttt{PC $\leftarrow$ PC+1}. Dispatch LUT maps \texttt{IR0} $\rightarrow$ \texttt{T\_ALU2B} in the same cycle.
+        \item \textbf{Cycle 2 (\texttt{FETCH\_B1}):} BIU reads \texttt{MEM[PC]} into \texttt{IR1} (\texttt{Rs0=R1, Rs1=R2}), \texttt{PC $\leftarrow$ PC+1}; register file latches \texttt{ACCA $\leftarrow$ R1}, \texttt{ACCB $\leftarrow$ R2}.
+        \item \textbf{Cycle 3 (\texttt{ALU\_EXEC\_WB}):} Hardwired ALU reads \texttt{IR0[7:3]=00001} (\texttt{ADD}), computes \texttt{ACCA + ACCB}, writes \texttt{R0}, updates \texttt{ZF/CF/OF} + \texttt{ALU\_RESIDUAL}, \texttt{U\_END=1} retires instruction.
+    \end{itemize}
+    \item \textbf{\texttt{MUL R0, R1, R2} (2 bytes, 10 deterministic cycles — Max-$F_{\max}$ Radix-4):}
+    \begin{itemize}[leftmargin=1.2em,itemsep=0.5pt]
+        \item \textbf{Cycles 1--2:} Identical \texttt{FETCH\_B0} + \texttt{FETCH\_B1}, latching \texttt{ACCA $\leftarrow$ R1}, \texttt{ACCB $\leftarrow$ R2}.
+        \item \textbf{Cycles 3--10 (8 Radix-4 MDU Beats):} \texttt{uROM} asserts \texttt{MDU\_START} and \texttt{WAIT\_MDU=1}, freezing \texttt{uPC} while the BIU holds \texttt{RD=1, WD=1}. Each cycle processes 2 bits of \texttt{ACCB} (accumulating $0, 1\times, 2\times,$ or $3\times\texttt{ACCA}$ via a single 16-bit adder). On Beat 8, \texttt{mdu\_done=1} commits \texttt{P[15:0] $\rightarrow$ R0}, \texttt{P[31:16] $\rightarrow$ ALU\_RESIDUAL}, updates \texttt{ZF/CF/OF}, and retires.
+    \end{itemize}
+    \item \textbf{\texttt{DIV R0, R1, R2} (2 bytes, 18 deterministic cycles — Exact Radix-2):}
+    \begin{itemize}[leftmargin=1.2em,itemsep=0.5pt]
+        \item \textbf{Cycles 1--2:} \texttt{FETCH\_B0} + \texttt{FETCH\_B1}, latching dividend \texttt{ACCA} and divisor \texttt{ACCB}.
+        \item \textbf{Cycles 3--18 (16 Radix-2 MDU Beats):} MDU shifts \texttt{rem} left by 1 bit with \texttt{ACCA[i]}, performs a 17-bit trial subtraction \texttt{rem - ACCB}, and sets \texttt{quot[i]} if non-negative. On Beat 16, \texttt{quot $\rightarrow$ R0} and exact remainder \texttt{rem $\rightarrow$ ALU\_RESIDUAL} (for \texttt{MOD}, the outputs swap). If \texttt{ACCB == 0}, MDU asserts \texttt{EM=1, ZF=1, R0=0} and redirects \texttt{uPC} to \texttt{TRAP\_SEQ} (Vector 1), where the BIU pushes 32-bit \texttt{PC} in 4 byte beats and jumps to \texttt{INT\_VEC1}.
+    \end{itemize}
+    \item \textbf{\texttt{LMR.w R0, [0xA0001000]} (6 bytes, 8 deterministic cycles + optional \texttt{RF} waits):}
+    \begin{itemize}[leftmargin=1.2em,itemsep=0.5pt]
+        \item \textbf{Cycles 1--2:} \texttt{FETCH\_B0} (\texttt{DS=1, Mode=01}) + \texttt{FETCH\_B1} (\texttt{Rd=R0}).
+        \item \textbf{Cycles 3--6 (\texttt{BIU\_FETCH32}):} \texttt{uROM} issues \texttt{FETCH\_ADDR32} + \texttt{WAIT\_BIU=1}; BIU fetches 4 Little-Endian address bytes into \texttt{MAR} while advancing \texttt{PC += 4}.
+        \item \textbf{Cycles 7--8 (\texttt{BIU\_RD16}):} BIU drives \texttt{MAR} and \texttt{MAR+1} onto \texttt{A0--A31} (pausing on any beat where \texttt{DWR=0} and \texttt{RF=0}), assembles the 16-bit word, writes \texttt{R0}, and retires.
+    \end{itemize}
+\end{enumerate}
+\end{archcallout}
+
+\subsection{Atomic Interrupt Arbitration and Critical-Path Balance ($F_{\max}$)}
+
+\begin{itemize}[leftmargin=10pt,itemsep=2pt]
+    \item \textbf{Strict Atomic Boundary Arbitration:} Hardware interrupts and asynchronous traps are sampled \textbf{exclusively when \texttt{U\_END = 1}} (never mid-instruction and never mid-BIU burst). The hardwired priority arbiter evaluates pending events in strict descending order:
+    \[
+    \begin{aligned}
+        \texttt{RESET} \;&\succ\; \text{Synchronous Faults (\texttt{DIV\_ZERO}, \texttt{ILLEGAL\_OP}, \texttt{PROT\_FAULT})} \\
+        &\succ\; \texttt{RDI (NMI)} \;\succ\; \text{Core Timers (IRQ 12--15)} \;\succ\; \text{External \texttt{IRQ}}
+    \end{aligned}
+    \]
+    If an unmasked interrupt or fault wins arbitration, \texttt{uPC} enters the shared 2-line \texttt{TRAP\_SEQ} routine instead of \texttt{FETCH\_B0}: \texttt{SP $\leftarrow$ SP$-$4}, \texttt{BIU\_PUSH32\_PC}, \texttt{FREG.INTR $\leftarrow$ 1}, \texttt{PC $\leftarrow$ IVT[vec]}.
+    \item \textbf{Why This Topology Maximizes $F_{\max}$:} Every combinational path inside the LIM2 core is balanced to approximately the delay of a \textbf{single 16-bit carry-chain adder plus one 4:1 multiplexer}:
+    \begin{itemize}[leftmargin=12pt,itemsep=1pt]
+        \item No internal tri-state buses (active directional MUX/DEMUX trees only);
+        \item No combinational 16$\times$16 multiplier array (replaced by 8-cycle Radix-4 MDU);
+        \item No combinational 16-bit divider (replaced by 16-cycle Radix-2 MDU);
+        \item No secondary microcode instruction decoder (horizontal 32-bit \texttt{uROM} wires directly drive control inputs);
+        \item No decode bubble (combinational 8b$\rightarrow$6b Dispatch LUT overlaps \texttt{FETCH\_B0}).
+    \end{itemize}
+\end{itemize}
+
+% ==============================================================================
+% SECTION 4: REGISTER MODEL
 % ==============================================================================
 \section{Register Model and System Cell Architecture}
 
@@ -531,7 +773,7 @@ The LIM M2 microarchitecture utilizes a strictly quantized, orthogonal register 
 \textbf{PC} & 32 & \texttt{0x00000000} & Instruction Ptr & Linear 32-bit physical Program Counter (up to 4~GB address space). \\
 \textbf{SP (SREG)} & 32 & \texttt{0x00000000} & Stack Pointer & Hardware stack pointer for subroutine calls, interrupts, and push/pop. \\
 \textbf{PT (PTREG)} & 32 & \texttt{0x00000000} & Base Pointer & Streaming memory pointer with automatic post-increment (\texttt{AIP}). \\
-\textbf{FREG} & 16 & \texttt{0x1800} & Status \& Control & Condition codes, ALU flags, interrupt enable (\texttt{MIE}), privilege (\texttt{PRV}). \\
+\textbf{FREG} & 32 & \texttt{0x00001800} & Status \& Control & Condition codes, ALU flags, interrupt enable (\texttt{MIE}), privilege (\texttt{PRV}), wait-on-write (\texttt{WWR}), page cache enable (\texttt{PCE}). \\
 \bottomrule
 \end{tabularx}
 \end{minipage}
@@ -543,7 +785,7 @@ The LIM M2 microarchitecture utilizes a strictly quantized, orthogonal register 
 All privileged and configuration registers are addressed via the \texttt{MSP} instruction as quantized 16-bit cells. A full 8-bit address space (\texttt{REG\_ID} \(0\)--\(255\)) is allocated. Registers wider than 16 bits are structured as consecutive pairs: the lower cell index represents the lower 16 bits (\texttt{\_lo}), while the higher cell index represents the upper 16 bits (\texttt{\_hi}). Both clean identifiers (\texttt{freg}, \texttt{sp}, \texttt{ir0}) and prefixed versions (\texttt{\$freg}, \texttt{\$sp}, \texttt{\$ir0}) are recognized interchangeably by the assembler.
 
 \vspace{1.5mm}
-\noindent\textbf{Table 3.1: Interrupt Vector Table (IVT) Cells (Cells 0--31, IRQ0--IRQ15)}
+\noindent\textbf{Table 4.1: Interrupt Vector Table (IVT) Cells (Cells 0--31, IRQ0--IRQ15)}
 \par\vspace{1mm}\noindent
 {\footnotesize
 \renewcommand{\arraystretch}{0.93}
@@ -553,7 +795,7 @@ All privileged and configuration registers are addressed via the \texttt{MSP} in
 \textcolor{white}{\textbf{Vector}} & \textcolor{white}{\textbf{Dec Cells}} & \textcolor{white}{\textbf{Hex Cells}} & \textcolor{white}{\textbf{Cell Aliases (Lo, Hi)}} & \textcolor{white}{\textbf{Functional Description and Handler Purpose}} \\
 \midrule
 \rowcolors{2}{limroweven}{white}
-\textbf{IRQ 0} (\texttt{ir0}) & 0, 1 & \texttt{0x00, 0x01} & \texttt{ir0\_lo, ir0\_hi} & Core Reset entry and Hardware Timer 0 ISR vector. \\
+\textbf{IRQ 0} (\texttt{ir0}) & 0, 1 & \texttt{0x00, 0x01} & \texttt{ir0\_lo, ir0\_hi} & Software Reset / Trap 0 ISR vector (invoked via \texttt{INT 0}; hardware \texttt{RESET} directly sets \texttt{PC = 0x00000000}). \\
 \textbf{IRQ 1} (\texttt{ir1}) & 2, 3 & \texttt{0x02, 0x03} & \texttt{ir1\_lo, ir1\_hi} & Arithmetic Error Trap (division by zero / \texttt{EM=1}). \\
 \textbf{IRQ 2} (\texttt{ir2}) & 4, 5 & \texttt{0x04, 0x05} & \texttt{ir2\_lo, ir2\_hi} & System Call Trap (Syscall service entry via \texttt{INT 2}). \\
 \textbf{IRQ 3} (\texttt{ir3}) & 6, 7 & \texttt{0x06, 0x07} & \texttt{ir3\_lo, ir3\_hi} & External Peripheral Interrupt 3 (UART / Terminal console). \\
@@ -570,7 +812,7 @@ All privileged and configuration registers are addressed via the \texttt{MSP} in
 
 \clearpage
 
-\noindent\textbf{Table 3.2: Privilege Protection Zones and Physical RAM Boundaries (Cells 32--63)}
+\noindent\textbf{Table 4.2: Privilege Protection Zones and Physical RAM Boundaries (Cells 32--63)}
 \par\vspace{1.5mm}\noindent
 {\footnotesize
 \renewcommand{\arraystretch}{0.93}
@@ -596,30 +838,32 @@ All privileged and configuration registers are addressed via the \texttt{MSP} in
 
 \clearpage
 
-\noindent\textbf{Table 3.3: Control Registers, Hardware Timers, and System Extensions (Cells 64--255)}
+\noindent\textbf{Table 4.3: Control Registers, Hardware Timers, and System Extensions (Cells 64--255)}
 \par\vspace{1.5mm}\noindent
 {\footnotesize
-\renewcommand{\arraystretch}{0.90}
-\begin{tabularx}{\textwidth}{@{} l c c l >{\raggedright\arraybackslash}X @{}}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.05}
+\begin{tabularx}{\textwidth}{@{} l c c >{\raggedright\arraybackslash}p{3.5cm} >{\raggedright\arraybackslash}X @{}}
 \toprule
 \rowcolor{limslate}
-\textcolor{white}{\textbf{Register}} & \textcolor{white}{\textbf{Dec Cells}} & \textcolor{white}{\textbf{Hex Cells}} & \textcolor{white}{\textbf{Mnemonics and Aliases}} & \textcolor{white}{\textbf{Functional Description and Microcode Usage}} \\
+\textcolor{white}{\textbf{Register}} & \textcolor{white}{\textbf{Dec}} & \textcolor{white}{\textbf{Hex}} & \textcolor{white}{\textbf{Mnemonics / Aliases}} & \textcolor{white}{\textbf{Functional Description and Microcode Usage}} \\
 \midrule
 \rowcolors{2}{limroweven}{white}
-\textbf{T1\_CNT} & 64, 65 & \texttt{0x40, 0x41} & \texttt{t1\_cnt} (\texttt{t1\_cnt\_lo, hi}) & 32-bit Up-counter for Timer 1. Increments every clock cycle. \\
-\textbf{T1\_MATCH} & 66, 67 & \texttt{0x42, 0x43} & \texttt{t1\_match} (\texttt{t1\_match\_lo, hi}) & 32-bit Comparator match threshold. Triggers IRQ 12 and resets \texttt{t1\_cnt}. \\
-\textbf{T1\_TIME} & 68, 69 & \texttt{0x44, 0x45} & \texttt{t1\_time} (\texttt{t1\_time\_lo, hi}) & 32-bit Elapsed time accumulator (increments upon each T1 match event). \\
-\textbf{T2\_CNT} & 70, 71 & \texttt{0x46, 0x47} & \texttt{t2\_cnt} (\texttt{t2\_cnt\_lo, hi}) & 32-bit Periodic Down-counter for Timer 2. Decrements every cycle. \\
-\textbf{T2\_RELOAD} & 72, 73 & \texttt{0x48, 0x49} & \texttt{t2\_reload} (\texttt{t2\_reload\_lo, hi}) & 32-bit Periodic reload period. Triggers IRQ 13 and reloads at zero. \\
-\textbf{T3\_CNT} & 74, 75 & \texttt{0x4A, 0x4B} & \texttt{t3\_cnt} (\texttt{t3\_cnt\_lo, hi}) & 32-bit One-shot Down-counter. Stops and triggers IRQ 14 upon zero. \\
-\textbf{T4\_CNT} & 76 & \texttt{0x4C} & \texttt{t4\_cnt} & 16-bit Instruction Quantum Down-counter (decrements per instruction). \\
+\textbf{T1\_CNT} & 64, 65 & \texttt{0x40--41} & \texttt{t1\_cnt} (\texttt{\_lo, \_hi}) & 32-bit Up-counter for Timer 1. Increments every clock cycle. \\
+\textbf{T1\_MATCH} & 66, 67 & \texttt{0x42--43} & \texttt{t1\_match} (\texttt{\_lo, \_hi}) & 32-bit Comparator match threshold. Triggers IRQ 12 and resets \texttt{t1\_cnt} (with carry-over). \\
+\textbf{T1\_TIME} & 68, 69 & \texttt{0x44--45} & \texttt{t1\_time} (\texttt{\_lo, \_hi}) & 32-bit Elapsed time accumulator (increments upon each T1 match event). \\
+\textbf{T2\_CNT} & 70, 71 & \texttt{0x46--47} & \texttt{t2\_cnt} (\texttt{\_lo, \_hi}) & 32-bit Periodic Down-counter for Timer 2. Decrements every cycle. \\
+\textbf{T2\_RELOAD} & 72, 73 & \texttt{0x48--49} & \texttt{t2\_reload} (\texttt{\_lo, \_hi}) & 32-bit Periodic reload period. Triggers IRQ 13 and reloads at zero. \\
+\textbf{T3\_CNT} & 74, 75 & \texttt{0x4A--4B} & \texttt{t3\_cnt} (\texttt{\_lo, \_hi}) & 32-bit One-shot Down-counter. Stops and triggers IRQ 14 upon zero. \\
+\textbf{T4\_CNT} & 76 & \texttt{0x4C} & \texttt{t4\_cnt} & 16-bit Instruction Quantum Down-counter (decrements per retired instruction). \\
 \textbf{T4\_RELOAD} & 77 & \texttt{0x4D} & \texttt{t4\_reload} & 16-bit Instruction quantum reload period. Triggers IRQ 15 at zero. \\
-\textbf{TSR} & 78 & \texttt{0x4E} & \texttt{tsr} (\texttt{timer\_ctrl}) & 16-bit Timer Setting Register: enables (15:12), IRQ masks (11:8), status (7:4). \\
-\textbf{Reserved} & 79--127 & \texttt{0x4F--0x7F} & --- & 49 Reserved cells for future core extensions and MMU tables. \\
-\textbf{FREG} & 128 & \texttt{0x80} & \texttt{freg} (\texttt{flags}, \texttt{sr}) & 16-bit Status and Control Flags: \texttt{ZF, CF, OF, EM, CMP, CLK, SSRC, MIE, DWR, PRV, AIP, DBIT, SMOD, INTR}. \\
-\textbf{SP (SREG)} & 129, 130 & \texttt{0x81, 0x82} & \texttt{sp} (\texttt{sp\_lo, sp\_hi}, \texttt{spl, sph}) & 32-bit Hardware Stack Pointer. Cell 129: \texttt{SP[15:0]} (\texttt{\_lo}), Cell 130: \texttt{SP[31:16]} (\texttt{\_hi}). \\
-\textbf{PT (PTREG)} & 131, 132 & \texttt{0x83, 0x84} & \texttt{ptreg} (\texttt{ptreg\_lo, ptreg\_hi}, \texttt{ptl, pth}) & 32-bit Streaming Base Pointer. Cell 131: \texttt{PT[15:0]} (\texttt{\_lo}), Cell 132: \texttt{PT[31:16]} (\texttt{\_hi}). Auto-incremented if \texttt{AIP=1}. \\
-\textbf{Reserved} & 133--255 & \texttt{0x85--0xFF} & --- & 123 Reserved cells for hardware peripherals. \\
+\textbf{TSR} & 78 & \texttt{0x4E} & \texttt{tsr} (\texttt{timer\_ctrl}) & 16-bit Timer Setting Register: enables (15:12), IRQ masks (11:8), status flags (7:4). \\
+\textbf{Reserved} & 79--127 & \texttt{0x4F--7F} & --- & 49 Reserved cells for future core extensions and MMU tables. \\
+\textbf{FREG\_LO} & 128 & \texttt{0x80} & \texttt{freg.l} (\texttt{freg\_lo}) & Lower 16-bit Status and Control Flags: \texttt{ZF, CF, OF, EM, CMP, CLK, SSRC, MIE, DWR, PRV, AIP, DBIT, SMOD, INTR}. \\
+\textbf{SP (SREG)} & 129, 130 & \texttt{0x81--82} & \texttt{sp} (\texttt{sp\_lo, sp\_hi}, \texttt{spl, sph}) & 32-bit Hardware Stack Pointer. Cell 129: \texttt{SP[15:0]} (\texttt{\_lo}), Cell 130: \texttt{SP[31:16]} (\texttt{\_hi}). \\
+\textbf{PT (PTREG)} & 131, 132 & \texttt{0x83--84} & \texttt{ptreg} (\texttt{ptreg\_lo, ptreg\_hi}, \texttt{ptl, pth}) & 32-bit Streaming Base Pointer. Cell 131: \texttt{PT[15:0]} (\texttt{\_lo}), Cell 132: \texttt{PT[31:16]} (\texttt{\_hi}). Auto-incremented if \texttt{AIP=1}. \\
+\textbf{FREG\_HI} & 133 & \texttt{0x85} & \texttt{freg.h} (\texttt{freg\_hi}) & Upper 16-bit Extended Control Flags: \texttt{WWR} (bit 16), \texttt{PCE} (bit 17), \texttt{T1\_IE..T4\_IE} (18--21), \texttt{KBD\_IE} (22), \texttt{DBG} (23). \\
+\textbf{Reserved} & 134--255 & \texttt{0x86--FF} & --- & 122 Reserved cells for hardware peripherals. \\
 \bottomrule
 \end{tabularx}
 }
@@ -639,6 +883,7 @@ Supported composite identifiers include:
 \begin{itemize}[leftmargin=10pt,itemsep=1pt]
     \item \textbf{\texttt{sp} / \texttt{sreg}:} 32-bit Hardware Stack Pointer (Cells 129 and 130).
     \item \textbf{\texttt{ptreg} / \texttt{pt}:} 32-bit Base Pointer (Cells 131 and 132).
+    \item \textbf{\texttt{freg} / \texttt{flags}:} 32-bit Status and Control Register (Cells 128 and 133).
     \item \textbf{\texttt{ir0} -- \texttt{ir15}:} 16 Interrupt Vectors IR0--IR15 (Cells \(2k\) and \(2k+1\)).
     \item \textbf{\texttt{pz0\_start} -- \texttt{pz6\_end} (\texttt{pv0} -- \texttt{pv13}):} 7 Privilege Zone boundary pairs.
     \item \textbf{\texttt{ram\_base} / \texttt{ram\_limit}:} Physical RAM boundaries (Cells 60/61 and 62/63).
@@ -648,11 +893,64 @@ Supported composite identifiers include:
 \end{itemize}
 
 % ==============================================================================
-% SECTION 4: FLAGS AND CONTROL REGISTER (FREG, 16-BIT)
+% SECTION 4: FLAGS AND CONTROL REGISTER (FREG, 32-BIT)
 % ==============================================================================
-\section{Flags and Control Register (FREG, 16-bit)}
+\section{Flags and Control Register (FREG, 32-bit)}
 
-The \texttt{FREG} register combines arithmetic condition flags, clocking configuration bits, interrupt enables, and core privilege mode.
+The \texttt{FREG} register is a 32-bit architectural status and control register (reset value \texttt{0x00001800}). It combines arithmetic condition flags, processor privilege modes, clocking profiles, interrupt enable masks, autonomous bus wait-on-write handshaking, and page-cache controls.
+
+In accordance with the quantized 16-bit system architecture, \texttt{FREG} is accessed via the \texttt{MSP} instruction as two independent 16-bit cells:
+\begin{itemize}[leftmargin=10pt,itemsep=1pt]
+    \item \textbf{\texttt{FREG\_LO} (\texttt{freg.l} / \texttt{freg\_lo}, Cell 128):} Lower 16 bits (bits 15--0).
+    \item \textbf{\texttt{FREG\_HI} (\texttt{freg.h} / \texttt{freg\_hi}, Cell 133):} Upper 16 bits (bits 31--16).
+\end{itemize}
+
+\subsection{Upper 16 Bits: Extended Control and Synchronization (\texttt{freg.h}, Cell 133)}
+
+\vspace{2mm}
+\noindent
+\begin{minipage}{\textwidth}
+\centering
+\begin{bytefield}[bitwidth=2.15em, endianness=big, lsb=16]{16}
+    \bitheader{16-31} \\
+    \bitbox{8}{\fontsize{5.2}{6.2}\selectfont\textbf{RESERVED (0)}} &
+    \bitbox{1}{\fontsize{4.2}{5.0}\selectfont\textbf{DBG}} &
+    \bitbox{1}{\fontsize{3.8}{4.6}\selectfont\textbf{KBD\_IE}} &
+    \bitbox{1}{\fontsize{4.0}{4.8}\selectfont\textbf{T4\_IE}} &
+    \bitbox{1}{\fontsize{4.0}{4.8}\selectfont\textbf{T3\_IE}} &
+    \bitbox{1}{\fontsize{4.0}{4.8}\selectfont\textbf{T2\_IE}} &
+    \bitbox{1}{\fontsize{4.0}{4.8}\selectfont\textbf{T1\_IE}} &
+    \bitbox{1}{\fontsize{4.2}{5.0}\selectfont\textbf{PCE}} &
+    \bitbox{1}{\fontsize{4.2}{5.0}\selectfont\textbf{WWR}}
+\end{bytefield}
+\end{minipage}
+\vspace{2.5mm}
+
+\noindent\textbf{Table 5.1: Upper 16-bit Field Map of FREG (\texttt{freg.h}, Cell 133)}
+\par\vspace{1.5mm}\noindent
+{\small
+\begin{tabularx}{\textwidth}{c c l X}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{Bit}} & \textcolor{white}{\textbf{Flag}} & \textcolor{white}{\textbf{Name}} & \textcolor{white}{\textbf{Functional Description}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+16 & \textbf{\texttt{WWR}} & Wait on Write & \textbf{Wait on Write Handshake.} When set (\texttt{WWR=1}), any memory write instruction (\texttt{LRM}) targeting an address \textbf{outside RAM boundaries} (MMIO device registers, external controllers) forces the core to pause and wait until the target device raises its readiness pin (\texttt{RF=1}) before advancing to the next instruction. Writes within RAM execute without delay. \\
+17 & \textbf{\texttt{PCE}} & Page Cache Enable & \textbf{Page Cache Enable.} Enables page-level buffering in \texttt{CachedRAMDevice} modules. When active, page hits return data instantly with zero wait states. \\
+18 & \textbf{\texttt{T1\_IE}} & Timer 1 Int Enable & Direct interrupt enable mirror mask for Hardware Timer 1 (IRQ 12). \\
+19 & \textbf{\texttt{T2\_IE}} & Timer 2 Int Enable & Direct interrupt enable mirror mask for Hardware Timer 2 (IRQ 13). \\
+20 & \textbf{\texttt{T3\_IE}} & Timer 3 Int Enable & Direct interrupt enable mirror mask for Hardware Timer 3 (IRQ 14). \\
+21 & \textbf{\texttt{T4\_IE}} & Timer 4 Int Enable & Direct interrupt enable mirror mask for Hardware Timer 4 (IRQ 15). \\
+22 & \textbf{\texttt{KBD\_IE}} & Keyboard Int Enable & Peripheral interrupt enable mask for external keyboard / input controller. \\
+23 & \textbf{\texttt{DBG}} & Debug Single-Step & Trap on instruction retirement for hardware single-step debugging. \\
+24--31 & \textbf{RES} & Reserved & Reserved for future architectural expansions; reads as 0. \\
+\bottomrule
+\end{tabularx}
+}
+
+\vspace{3mm}
+
+\subsection{Lower 16 Bits: Arithmetic Status and Core Control (\texttt{freg.l}, Cell 128)}
 
 \vspace{2mm}
 \noindent
@@ -676,9 +974,9 @@ The \texttt{FREG} register combines arithmetic condition flags, clocking configu
     \bitbox{1}{\fontsize{4.5}{5.2}\selectfont\textbf{ZF}}
 \end{bytefield}
 \end{minipage}
-\vspace{3mm}
+\vspace{2.5mm}
 
-\noindent\textbf{Table 4.1: Bit Definition Map of Flags and Control Register (FREG)}
+\noindent\textbf{Table 5.2: Lower 16-bit Field Map of FREG (\texttt{freg.l}, Cell 128)}
 \par\vspace{1.5mm}\noindent
 {\small
 \begin{tabularx}{\textwidth}{c c l X}
@@ -743,7 +1041,7 @@ The \texttt{TSR} register manages hardware enable bits, independent interrupt ma
 \end{minipage}
 \vspace{3mm}
 
-\noindent\textbf{Table 5.1: Bit Definition Map of Timer Setting Register (TSR)}
+\noindent\textbf{Table 6.1: Bit Definition Map of Timer Setting Register (TSR)}
 \par\vspace{1.5mm}\noindent
 {\small
 \begin{tabularx}{\textwidth}{c c l X}
@@ -807,12 +1105,16 @@ The \texttt{TSR} register manages hardware enable bits, independent interrupt ma
 
 In real hardware silicon, instructions require a variable number of clock generator cycles depending on instruction complexity, memory bus transfers, ALU latencies, and operand addressing modes:
 \begin{itemize}[leftmargin=10pt,itemsep=1.5pt]
-    \item \textbf{Single-cycle fast operations (1--2 cycles):} \texttt{NOP}, \texttt{HALT}, register increments/decrements (\texttt{INC}, \texttt{DEC}), and bit shifts (\texttt{BSL}, \texttt{BSR}).
-    \item \textbf{ALU register operations (2--3 cycles):} \texttt{ADD}, \texttt{SUB}, \texttt{AND}, \texttt{OR}, \texttt{XOR}, \texttt{NAND}, \texttt{NOR}, \texttt{XNOR}, \texttt{LRR}, \texttt{NOT}, \texttt{CMP}.
-    \item \textbf{Memory loads and stores (\texttt{LMR}, \texttt{LRM}):} 2--3 cycles for immediate literals; 4--6 cycles for 32-bit absolute addresses (\texttt{[ADDR]}); 2--4 cycles for streaming pointer (\texttt{[PTREG]}); 3--5 cycles for register-pair addresses (\texttt{[Rh:Rl]}).
-    \item \textbf{Multi-cycle arithmetic:} 4--6 cycles for multiplication (\texttt{MUL}); 6--10 cycles for hardware division and modulo (\texttt{DIV}, \texttt{MOD}).
-    \item \textbf{Branches and control flow:} 3--4 cycles for jumps (\texttt{JMP}, \texttt{JCR}, \texttt{JO}, \texttt{JZ}); 5--7 cycles for subroutine calls (\texttt{CALL}) and interrupts (\texttt{INT}).
-    \item \textbf{System register management (\texttt{MSP}):} 2--4 cycles.
+    \item \textbf{Single-cycle fast operations (1--2 cycles):} \texttt{NOP} (1 cycle), \texttt{HALT} (1 cycle), register increments/decrements (\texttt{INC}, \texttt{DEC}: 2 cycles), and 1-bit shifts (\texttt{BSL}, \texttt{BSR}: 2 cycles).
+    \item \textbf{ALU register operations (3 cycles):} \texttt{ADD}, \texttt{SUB}, \texttt{AND}, \texttt{OR}, \texttt{XOR}, \texttt{NAND}, \texttt{NOR}, \texttt{XNOR}, \texttt{LRR}, \texttt{NOT}, \texttt{CMP} (2-byte BIU fetch + 1 ALU/bypass cycle).
+    \item \textbf{Memory loads and stores (\texttt{LMR}, \texttt{LRM}):} Executed via the 8-bit external data bus (\texttt{D0--D7}), requiring the Bus Interface Unit (BIU) to perform 1, 2, or 4 consecutive byte read/write cycles (Little-Endian, each subject to \texttt{RF} wait-state hold when \texttt{DWR=0}): 3--4 cycles for immediate literals (\texttt{.b}/\texttt{.w}); 7--8 cycles for 32-bit direct addresses (\texttt{[ADDR]}, 6-byte fetch + 1/2-byte data transfer); 3--4 cycles for streaming pointer (\texttt{[PTREG]}, 2-byte fetch + 1/2-byte data transfer); 4--5 cycles for register-pair addresses (\texttt{[Rh:Rl]}).
+    \item \textbf{Multi-cycle iterative arithmetic (Max-$F_{\max}$ Microarchitecture):}
+    \begin{itemize}[leftmargin=12pt,itemsep=1pt,topsep=1pt]
+        \item \textbf{Multiplication (\texttt{MUL}):} Strictly deterministic \textbf{10 cycles} (2-byte BIU instruction fetch + \textbf{8 iterative Radix-4 2-bit-per-cycle shift-and-add microcode iterations} inside the ALU). Eliminating a combinational 16$\times$16 multiplier array keeps the core's critical path strictly bounded by the 16-bit adder, maximizing global clock frequency $F_{\max}$ for every instruction in the ISA.
+        \item \textbf{Division and Modulo (\texttt{DIV}, \texttt{MOD}):} Strictly deterministic \textbf{18 cycles} (2-byte BIU instruction fetch + \textbf{16 iterative Radix-2 shift-and-subtract microcode iterations} inside the ALU). Guarantees 100\% bit-exact integer quotient and remainder ($A = Q \cdot B + R$) in shared minimal hardware with zero penalty to $F_{\max}$, while the BIU holds the external bus idle.
+    \end{itemize}
+    \item \textbf{Stack, branches, and control flow:} 3--4 cycles for 16-bit stack transfers (\texttt{PUSH}, \texttt{POP}: 1-byte fetch + 2-byte BIU transfer); 2--9 cycles for jumps (\texttt{JMP}, \texttt{JCR}, \texttt{JO}, \texttt{JZ}, depending on 1/2/5-byte fetch and optional 4-byte indirect pointer read); 6--10 cycles for subroutine calls (\texttt{CALL}) and software/hardware interrupts (\texttt{INT}: 2-byte fetch + 4 consecutive byte-write BIU cycles pushing 32-bit \texttt{PC}); 5 cycles for \texttt{RET} (1-byte fetch + 4-byte stack pop).
+    \item \textbf{System register management (\texttt{MSP}):} 2--3 cycles for 2-byte \texttt{R7}-bridge transfers (\texttt{MSP.ldr}/\texttt{MSP.str}); 4--5 cycles for 4-byte immediate operations (\texttt{MSP.ld}/\texttt{and}/\texttt{or}/\texttt{xor}/\texttt{onb}/\texttt{offb}).
 \end{itemize}
 
 \begin{archcallout}[title={Non-Preemptible Instruction Execution and Zero-Loss Carry-Over}]
@@ -838,37 +1140,56 @@ In real hardware silicon, instructions require a variable number of clock genera
 \end{enumerate}
 \end{archcallout}
 
-\subsection{Timer Programming and Assembly Examples}
+\subsection{Timer Programming and Native Machine-Level Assembly Examples}
 
-Timers are initialized and controlled entirely through the 16-bit quantized \texttt{MSP} instruction subsystem:
+Timers are initialized and controlled directly through the 16-bit quantized \texttt{MSP} instruction subsystem. At the machine-code level, 32-bit timer registers are loaded sequentially as two 4-byte \texttt{MSP.ld} instructions (\texttt{\_lo} cell first, then \texttt{\_hi} cell):
 
-\begin{examplebox}[title={Initializing Timer 1 (1 kHz Real-Time Clock) and Timer 4 (OS Quantum Preemption)}]
+\begin{examplebox}[title={Native Sequential Init: Timer 1 (1 kHz RTC) and Timer 4 (OS Quantum Preemption)}]
 \begin{limasm}
-; --- 1. Set Up Timer 1 for 1 kHz Tick on a 50 MHz Core ---
-MSP.ld  t1_match, 50000        ; 50,000 cycles = 1 ms at 50 MHz
-MSP.ld  t1_time, 0             ; Reset elapsed millisecond counter
-MSP.ld  t1_cnt, 0              ; Reset cycle counter
+; --- 1. Timer 1: 50,000 cycles (0x0000C350) = 1 ms at 50 MHz (Cells 0x40..0x45) ---
+MSP.ld  t1_match_lo, 0xC350    ; Cell 0x42 (66) <- 0xC350  | D0 42 50 C3
+MSP.ld  t1_match_hi, 0x0000    ; Cell 0x43 (67) <- 0x0000  | D0 43 00 00
+MSP.ld  t1_time_lo,  0x0000    ; Cell 0x44 (68) <- 0x0000  | D0 44 00 00
+MSP.ld  t1_time_hi,  0x0000    ; Cell 0x45 (69) <- 0x0000  | D0 45 00 00
+MSP.ld  t1_cnt_lo,   0x0000    ; Cell 0x40 (64) <- 0x0000  | D0 40 00 00
+MSP.ld  t1_cnt_hi,   0x0000    ; Cell 0x41 (65) <- 0x0000  | D0 41 00 00
 
-; --- 2. Set Up Timer 4 for 1000-Instruction Preemptive Time Slice ---
-MSP.ld  t4_reload, 1000        ; Quantum length: 1000 instructions
-MSP.ld  t4_cnt, 1000           ; Initialize quantum counter
+; --- 2. Timer 4: 1000-Instruction Quantum (0x03E8, Cells 0x4C..0x4D) ---
+MSP.ld  t4_reload,   0x03E8    ; Cell 0x4D (77) <- 0x03E8  | D0 4D E8 03
+MSP.ld  t4_cnt,      0x03E8    ; Cell 0x4C (76) <- 0x03E8  | D0 4C E8 03
 
-; --- 3. Enable Timers and Unmask Interrupts in TSR ---
-; Bit 15 (T1_EN) + Bit 11 (T1_IE) = 0x8800
-; Bit 12 (T4_EN) + Bit 8  (T4_IE) = 0x1100
-; Combined TSR word = 0x9900
-MSP.ld  tsr, 0x9900            ; Arm Timer 1 and Timer 4 simultaneously
+; --- 3. Arm Timers and Unmask IRQs in TSR (Cell 0x4E / 78) ---
+; Bit 15 (T1_EN) + Bit 11 (T1_IE) = 0x8800; Bit 12 (T4_EN) + Bit 8 (T4_IE) = 0x1100
+MSP.ld  tsr,         0x9900    ; Cell 0x4E (78) <- 0x9900  | D0 4E 00 99
 \end{limasm}
+\vspace{1mm}
+\footnotesize\color{limmuted}
+\textbf{Raw Hex Stream (36 bytes):} \texttt{D0 42 50 C3 D0 43 00 00 D0 44 00 00 D0 45 00 00 D0 40 00 00 D0 41 00 00 D0 4D E8 03 D0 4C E8 03 D0 4E 00 99}
 \end{examplebox}
 
-\begin{examplebox}[title={One-Shot Countdown with Timer 3}]
+\begin{examplebox}[title={Native Sequential One-Shot Countdown with Timer 3 (Hex + Binary Byte Dump)}]
 \begin{limasm}
-; Set a one-shot timeout of 2,000,000 cycles
-MSP.ld   t3_cnt, 2000000       ; Write 32-bit delay count (Cells 74, 75)
-MSP.onb  tsr, 0x2200           ; Set T3_EN (bit 13) and T3_IE (bit 9)
-; Core continues execution... when 2,000,000 cycles elapse:
-; Hardware automatically deasserts T3_EN, sets T3_IF, and vectors to IRQ 14.
+; Set a 32-bit one-shot timeout of 2,000,000 cycles (0x001E8480) in Cells 0x4A..0x4B:
+MSP.ld   t3_cnt_lo, 0x8480     ; Cell 0x4A (74) <- 0x8480 (low 16 bits)
+MSP.ld   t3_cnt_hi, 0x001E     ; Cell 0x4B (75) <- 0x001E (high 16 bits)
+MSP.onb  tsr,       0x2200     ; Cell 0x4E (78) |= 0x2200 (T3_EN | T3_IE)
+; When 2,000,000 cycles elapse: hardware clears T3_EN, sets T3_IF, vectors to IRQ 14.
 \end{limasm}
+\vspace{1.5mm}
+{\noindent\scriptsize\ttfamily\setlength{\tabcolsep}{4pt}%
+\renewcommand{\arraystretch}{1.05}%
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{\textsf{Off}}} & \textcolor{white}{\textbf{\textsf{Native Instruction}}} & \textcolor{white}{\textbf{\textsf{Hex Dump}}} & \textcolor{white}{\textbf{\textsf{Binary Byte Dump (B0: op|sub, B1: REG\_ID, B2: lo, B3: hi)}}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+0x00 & MSP.ld  t3\_cnt\_lo, 0x8480 & \textbf{D0 4A 80 84} & 11010000 01001010 10000000 10000100 \\
+0x04 & MSP.ld  t3\_cnt\_hi, 0x001E & \textbf{D0 4B 1E 00} & 11010000 01001011 00011110 00000000 \\
+0x08 & MSP.onb tsr, 0x2200        & \textbf{D6 4E 00 22} & 11010110 01001110 00000000 00100010 \\
+\bottomrule
+\end{tabularx}
+}
 \end{examplebox}
 
 % ==============================================================================
@@ -881,7 +1202,7 @@ MSP.onb  tsr, 0x2200           ; Set T3_EN (bit 13) and T3_IE (bit 9)
 \begin{archcallout}[title={Guaranteed Initial State After Reset (RESET)}]
 Upon power-on or assertion of the external \texttt{RESET} signal:
 \begin{enumerate}
-    \item All general-purpose registers (\texttt{R0}--\texttt{R7}), program counter \texttt{PC}, stack pointer \texttt{SP}, address pointer \texttt{PT}, and all system vectors (\texttt{INT\_VECx}, \texttt{PZV\_VECx}, \texttt{MEM\_VECx}) are strictly cleared to \textbf{\texttt{0x00000000}}.
+    \item All general-purpose registers (\texttt{R0}--\texttt{R7}), program counter \texttt{PC}, stack pointer \texttt{SP}, address pointer \texttt{PT}, and all system vectors (\texttt{INT\_VECx}, \texttt{PZV\_VECx}, \texttt{MEM\_VECx}) are strictly cleared to \textbf{\texttt{0x00000000}}. Hardware \texttt{RESET} directly resets \(\texttt{PC} \leftarrow \texttt{0x00000000}\) without consulting the interrupt vector table; vector \texttt{INT\_VEC0} is reserved exclusively for software \texttt{INT 0} traps (e.g., configurable warm reboot) once populated by startup code.
     \item The flags register \texttt{FREG} is initialized to \textbf{\texttt{0x1800}}:
     \begin{itemize}
         \item \texttt{PRV = 1} (Supervisor Mode active: system is ready for initial programmer setup);
@@ -911,15 +1232,29 @@ Upon power-on or assertion of the external \texttt{RESET} signal:
 \subsection{Interface Signals}
 \begin{itemize}
     \item \textbf{A0 -- A31:} 32 address bus lines (direct linear access to 4~GB memory).
-    \item \textbf{D0 -- D7:} 8 bidirectional data bus lines (direct drive and interfacing).
+    \item \textbf{D0 -- D7:} 8 bidirectional data bus lines (direct byte-wide interfacing; 16-bit words and 32-bit addresses are serialized by the BIU).
     \item \textbf{RD, WD:} Read and Write strobes, active low.
-    \item \textbf{RF (Ready Flag):} External device ready input. When \(\texttt{DWR}=0\), CPU suspends microcode until \texttt{RF} goes high.
+    \item \textbf{RF (Ready Flag):} External device ready input. When \(\texttt{DWR}=0\), the BIU holds the active bus cycle and suspends microcode until \texttt{RF} goes high.
     \item \textbf{IA (Interrupt Accepted):} Interrupt acknowledgment output pulse.
     \item \textbf{RDI (Raw Direct Interrupt):} Non-maskable direct hardware interrupt input.
     \item \textbf{CLK0, CLK1:} Two-phase external core clock inputs.
-    \item \textbf{RESET:} Hardware master reset input.
+    \item \textbf{RESET:} Hardware master reset input (directly forces \(\texttt{PC} \leftarrow \texttt{0x00000000}\)).
     \item \textbf{VCC, GND:} Logic power (+5V) and system ground.
 \end{itemize}
+
+\subsection{Bus Interface Unit (BIU) Multi-Byte Transfer Protocol}
+
+Because the LIM2 core operates internally on \textbf{16-bit data words} and \textbf{32-bit physical addresses} while exposing an \textbf{8-bit external data bus (\texttt{D0--D7})}, all multi-byte bus transactions are orchestrated by the internal \textbf{Bus Interface Unit (BIU)} in strict Little-Endian byte order:
+
+\begin{archcallout}[title={BIU 1-, 2-, and 4-Cycle Bus Serialization and \texttt{RF} Handshaking}]
+\begin{itemize}[leftmargin=10pt,itemsep=1.5pt,topsep=1pt,parsep=0pt]
+    \item \textbf{1-Byte Transfer (1 Bus Cycle):} Used for single-byte opcode/config fetches, 8-bit \texttt{LMR.b}/\texttt{LRM.b} memory and MMIO accesses, and interrupt vector ID ingestion over \texttt{D0--D7}. Drives address \(A\) once with \texttt{RD} or \texttt{WD}.
+    \item \textbf{2-Byte Transfer (2 Consecutive Bus Cycles, Little-Endian):} Used for 16-bit word memory accesses (\texttt{LMR.w}/\texttt{LRM.w}), 16-bit immediate operands, and 16-bit GPR stack transfers (\texttt{PUSH}/\texttt{POP}). The BIU performs two sequential byte accesses at addresses \(A\) (low byte \texttt{[7:0]}) and \(A+1\) (high byte \texttt{[15:8]}).
+    \item \textbf{4-Byte Transfer (4 Consecutive Bus Cycles, Little-Endian):} Used for fetching 32-bit immediate addresses (\texttt{LMR}/\texttt{LRM} direct mode, 32-bit \texttt{JMP}/\texttt{CALL}/conditional branch targets), indirect 32-bit pointer dereferences, and 32-bit \texttt{PC} stack pushes/pops (\texttt{CALL}, \texttt{INT}, \texttt{RET}, and hardware exception traps). The BIU steps sequentially across addresses \(A, A+1, A+2, A+3\).
+    \item \textbf{Per-Cycle \texttt{RF} Hold (\texttt{DWR = 0}):} During \emph{every individual byte cycle} of a 1-, 2-, or 4-byte transfer, if wait-state monitoring is active (\(\texttt{DWR}=0\)), the BIU holds \texttt{A0--A31}, write data on \texttt{D0--D7}, and the active strobe (\texttt{RD} or \texttt{WD}) steady while stalling the microcode sequencer until the addressed device asserts \(\texttt{RF}=1\). When \(\texttt{DWR}=1\), wait-state sampling is bypassed and each byte cycle advances unconditionally.
+    \item \textbf{Bus Hold During Multi-Cycle ALU Execution:} During multi-cycle internal ALU loops — specifically the \textbf{8-cycle iterative Radix-4 multiplier} (\texttt{MUL}) and the \textbf{16-cycle iterative Radix-2 shift-and-subtract divider} (\texttt{DIV} and \texttt{MOD}) — the BIU keeps \texttt{RD} and \texttt{WD} de-asserted and holds the external bus idle until the microcode sequence retires.
+\end{itemize}
+\end{archcallout}
 
 \subsection{Packaging Options}
 
@@ -1043,8 +1378,8 @@ The instruction set defines 32 primary opcodes. The summary catalog is provided 
 00000 & \texttt{\textbf{NOP}}  & \textcolor{limmuted}{\textbf{Control}}     & No operation; clears ALU residual latch. \\
 00001 & \texttt{\textbf{ADD}}  & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Addition with automatic carry cascading via ALU residual latch. \\
 00010 & \texttt{\textbf{SUB}}  & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Subtraction with automatic borrow cascading via ALU residual latch. \\
-00011 & \texttt{\textbf{MUL}}  & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Multiplication with upper word capture in ALU residual latch. \\
-00100 & \texttt{\textbf{DIV}}  & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Integer division with remainder capture in internal ALU latch. \\
+00011 & \texttt{\textbf{MUL}}  & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Multi-cycle iterative Radix-4 multiplication (8 ALU cycles, 10 total) with upper word latch. \\
+00100 & \texttt{\textbf{DIV}}  & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Multi-cycle iterative Radix-2 integer division (16 ALU cycles, 18 total) with remainder latch. \\
 00101 & \texttt{\textbf{LMR}}  & \textcolor{limdark}{\textbf{Memory}}       & Load into register from memory or input; config 0--3, size 8/16-bit. \\
 00110 & \texttt{\textbf{LRM}}  & \textcolor{limdark}{\textbf{Memory}}       & Store from register to memory or output; config 0--2, size 8/16-bit. \\
 00111 & \texttt{\textbf{LRR}}  & \textcolor{limdark}{\textbf{Transfer}}     & Direct register-to-register copy via bypass MUX. \\
@@ -1078,7 +1413,7 @@ The instruction set defines 32 primary opcodes. The summary catalog is provided 
 11000 & \texttt{\textbf{BSL}}        & \textcolor{limorangeaccent}{\textbf{Shifts}}     & Bitwise left shift by 1 with displaced bit capture. \\
 11001 & \texttt{\textbf{BSR}}        & \textcolor{limorangeaccent}{\textbf{Shifts}}     & Bitwise right shift by 1 with displaced bit capture. \\
 11010 & \texttt{\textbf{MSP}}        & \textcolor{limmuted}{\textbf{System}}      & Special register manipulation (FREG, PTREG, SP, vectors). \\
-11011 & \texttt{\textbf{MOD}}        & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Integer modulo computation (remainder of division). \\
+11011 & \texttt{\textbf{MOD}}        & \textcolor{limorangeaccent}{\textbf{Arithmetic}} & Multi-cycle iterative Radix-2 integer modulo (16 ALU cycles, 18 total; division remainder). \\
 11100 & \texttt{\textbf{INTR / INT}} & \textcolor{limmuted}{\textbf{System}}      & Software interrupt; length 2 bytes, vector IR0--IR15. \\
 11101 & \texttt{\textbf{CALL}}       & \textcolor{limdark}{\textbf{Branch}}       & Subroutine call with 32-bit PC pushed to SP stack (modes 0--3). \\
 11110 & \texttt{\textbf{RET}}        & \textcolor{limdark}{\textbf{Branch}}       & Subroutine return with 32-bit PC popped from SP stack. \\
@@ -1312,7 +1647,7 @@ SUB  \reg0, \reg1, \reg2     ; \reg0 = \reg1 - \reg2
 % ------------------------------------------------------------------------------
 % 00011: MUL
 % ------------------------------------------------------------------------------
-\instructionpage{00011}{MUL}{Arithmetic}{Multiplication with upper word capture in ALU residual latch.}
+\instructionpage{00011}{MUL}{Arithmetic}{Multi-cycle iterative Radix-4 multiplication (8 ALU cycles, 10 total) with upper word latch.}
 \subsubsection*{Instruction Format Diagram}
 \begin{instructiondiagram}
     \begin{bytefield}[bitwidth=2.4em, endianness=big]{8}
@@ -1326,11 +1661,11 @@ SUB  \reg0, \reg1, \reg2     ; \reg0 = \reg1 - \reg2
 \end{instructiondiagram}
 
 \begin{instructiondesc}[title={Detailed Description and Microcode Semantics}]
-The \texttt{MUL} (Multiply) instruction computes the product of two register operands:
+The \texttt{MUL} (Multiply) instruction computes the 32-bit product of two 16-bit register operands using an iterative Radix-4 hardware multiplier:
 \begin{itemize}
-    \item \textbf{Data Path:} Computes the product of operands from the register pair designated by \texttt{Operand 0} and \texttt{Operand 1}, pointing to user registers \textbf{R0--R7}.
-    \item \textbf{Residual Accumulator:} The lower 16 bits of the 32-bit product are placed in the \texttt{Result} register, while the upper 16 bits are captured into the internal post-arithmetic ALU accumulator latch.
-    \item \textbf{Registers:} The low word of the result is stored into \texttt{Result} (\texttt{R0--R7}).
+    \item \textbf{Data Path:} Computes the exact product of operands from \texttt{Operand 0} and \texttt{Operand 1} (user registers \textbf{R0--R7}).
+    \item \textbf{Multi-Cycle Iterative Radix-4 Execution (8 ALU Cycles, 10 Total):} Rather than synthesizing a single-cycle combinational 16$\times$16 multiplier array (which would create a deep carry chain, consume large silicon area, and severely cap maximum core clock frequency $F_{\max}$ for every instruction), \texttt{MUL} executes as a deterministic microcode loop performing \textbf{8 iterative Radix-4 (2-bit-per-cycle) shift-and-add / Booth steps} inside the ALU while the Bus Interface Unit (BIU) holds the external bus idle. Because each iteration only traverses a 16-bit adder and partial-product multiplexer, the core's global $F_{\max}$ remains unconstrained.
+    \item \textbf{Residual Accumulator:} The lower 16 bits of the 32-bit product are stored in \texttt{Result} (\texttt{R0--R7}), while the upper 16 bits are captured in the internal post-arithmetic \texttt{ALU\_RESIDUAL} latch.
 \end{itemize}
 \end{instructiondesc}
 
@@ -1346,26 +1681,25 @@ The \texttt{MUL} (Multiply) instruction computes the product of two register ope
     \noindent
     \begin{tabularx}{\textwidth}{@{}l l l X@{}}
         \textbf{Length:} 2 bytes &
-        \textbf{Operands:} 3 &
+        \textbf{Latency:} 10 cycles (2 fetch + 8 Radix-4) &
         \textbf{Mode:} User / Supervisor &
-        \textbf{Flags affected:} On arithmetic overflow, bit \texttt{OF} is asserted to log. 1.
+        \textbf{Flags affected:} \texttt{ZF} (low word = 0), \texttt{CF}, \texttt{OF} (product overflow).
     \end{tabularx}
 \end{tcolorbox}
 
 \begin{examplebox}[title={Usage Example (LIM2 Assembly)}]
 \begin{limasm}
-MUL  \reg0, \reg1, \reg2     ; \reg0 = \reg1 * \reg2 
+MUL  \reg0, \reg1, \reg2     ; \reg0 = (\reg1 * \reg2)[15:0], ALU_RESIDUAL = [31:16]
 \end{limasm}
 \vspace{1.5mm}
 \footnotesize\color{limmuted}
-\textbf{Operational Notes:} The \texttt{MUL} instruction multiplies two values from user registers. If an overflow occurs, flags \texttt{CF} and \texttt{OF} are asserted to logical 1, and the post-arithmetic accumulator captures the upper 16 bits of the product.
+\textbf{Operational Notes:} The \texttt{MUL} instruction trades single-instruction multiplication latency (10 deterministic cycles total) for maximum core clock frequency $F_{\max}$ and minimal silicon area across all non-multiply instructions. If the 32-bit product exceeds 16 bits, flags \texttt{CF} and \texttt{OF} are asserted to logical 1, and \texttt{ALU\_RESIDUAL} captures the upper 16 bits.
 \end{examplebox}
-The multiplication operation in the \textbf{LIM2} ALU is single-cycle in silicon, though the complete instruction takes multiple clock phases due to the microcoded core sequencing.
 
 % ------------------------------------------------------------------------------
 % 00100: DIV
 % ------------------------------------------------------------------------------
-\instructionpage{00100}{DIV}{Arithmetic}{Division with remainder capture in internal ALU latch.}
+\instructionpage{00100}{DIV}{Arithmetic}{Multi-cycle iterative Radix-2 division (16 ALU cycles, 18 total) with remainder latch.}
 \subsubsection*{Instruction Format Diagram}
 \begin{instructiondiagram}
     \begin{bytefield}[bitwidth=2.4em, endianness=big]{8}
@@ -1379,10 +1713,11 @@ The multiplication operation in the \textbf{LIM2} ALU is single-cycle in silicon
 \end{instructiondiagram}
 
 \begin{instructiondesc}[title={Detailed Description and Microcode Semantics}]
-The \texttt{DIV} (Divide) instruction calculates the integer quotient of two register values:
+The \texttt{DIV} (Divide) instruction calculates the exact integer quotient of two 16-bit register values:
 \begin{itemize}
-    \item \textbf{Data Path:} Computes the integer quotient of the pair of registers designated by \texttt{Operand 0} and \texttt{Operand 1}, targeting user registers \textbf{R0--R7}.
-    \item \textbf{Corner Cases:} The minimum result in integer division is 0, including cases where \( 1 > \frac{A}{B} > 0\). In such cases, \texttt{ZF} is asserted to logical 1 and the resulting quotient is 0. Division by zero triggers the \texttt{EM} math fault and vectors to ISR 1.
+    \item \textbf{Data Path:} Computes the 100\% bit-exact integer quotient of \texttt{Operand 0} ($A$) divided by \texttt{Operand 1} ($B$), writing $Q = \lfloor A / B \rfloor$ to \texttt{Result} (\textbf{R0--R7}) while simultaneously latching the exact 16-bit remainder $R = A \bmod B$ into \texttt{ALU\_RESIDUAL} ($A = Q \cdot B + R$).
+    \item \textbf{Multi-Cycle Iterative Radix-2 Execution (16 ALU Cycles, 18 Total):} Rather than implementing a combinational 16-bit divider (which would dominate the critical path and slash $F_{\max}$) or an approximate reciprocal/magic-number divider (which introduces off-by-one integer errors or requires large LUTs and correction passes), \texttt{DIV} runs a strictly deterministic \textbf{16-cycle iterative Radix-2 shift-and-subtract} microcode loop inside the ALU while the Bus Interface Unit (BIU) holds the external bus idle.
+    \item \textbf{Corner Cases:} The minimum result in integer division is 0, including cases where \( 1 > \frac{A}{B} > 0\). In such cases, \texttt{ZF} is asserted to logical 1 and the resulting quotient is 0. Division by zero (\texttt{Operand 1} = 0) sets \texttt{EM=1}, \texttt{ZF=1}, \texttt{Result=0x0000}, and traps unconditionally to ISR Vector 1 (\texttt{INT\_VEC1}).
 \end{itemize}
 \end{instructiondesc}
 
@@ -1398,19 +1733,19 @@ The \texttt{DIV} (Divide) instruction calculates the integer quotient of two reg
     \noindent
     \begin{tabularx}{\textwidth}{@{}l l l X@{}}
         \textbf{Length:} 2 bytes &
-        \textbf{Operands:} 3 &
+        \textbf{Latency:} 18 cycles (2 fetch + 16 Radix-2) &
         \textbf{Mode:} User / Supervisor &
-        \textbf{Flags affected:} On arithmetic overflow, bit \texttt{OF} is asserted to log. 1.
+        \textbf{Flags affected:} \texttt{ZF} (if quotient is 0), \texttt{EM} (on division by 0).
     \end{tabularx}
 \end{tcolorbox}
 
 \begin{examplebox}[title={Usage Example (LIM2 Assembly)}]
 \begin{limasm}
-DIV  \reg0, \reg1, \reg2     ; \reg0 = \reg1 // \reg2 
+DIV  \reg0, \reg1, \reg2     ; \reg0 = \reg1 // \reg2, ALU_RESIDUAL = \reg1 % \reg2
 \end{limasm}
 \vspace{1.5mm}
 \footnotesize\color{limmuted}
-\textbf{Operational Notes:} The \texttt{DIV} instruction performs integer division between user registers. If \( 1 > \frac{A}{B} > 0\), the result is set to 0 and the \texttt{ZF} flag is asserted to logical 1.
+\textbf{Operational Notes:} The \texttt{DIV} instruction executes in a strictly deterministic 18 cycles (2-byte BIU fetch + 16 Radix-2 shift-and-subtract ALU iterations) while the bus controller holds the external bus idle, avoiding a combinational divider critical path and guaranteeing exact quotient and remainder. Division by compile-time constants may optionally be strength-reduced by compilers/assemblers to \texttt{MUL} + shift.
 \end{examplebox}
 
 
@@ -3199,10 +3534,11 @@ The \texttt{MSP} instruction provides dedicated bitwise masking and flag togglin
 \textbf{MEM} & 60--63 & \texttt{0x3C--0x3F} & \texttt{ram\_base}, \texttt{ram\_limit} & User RAM Physical Base (60, 61) and Limit (62, 63). \\
 \textbf{SYS\_EXT} & 64--78 & \texttt{0x40--0x4E} & \texttt{sys0}..\texttt{sys14} & 15 Reserved system registers for coprocessors and timers. \\
 \textbf{Reserved} & 79--127 & \texttt{0x4F--0x7F} & --- & 49 Reserved cells for core extensions. \\
-\textbf{FREG} & 128 & \texttt{0x80} & \texttt{freg} (\texttt{flags}) & Status and Control Flags Register (ZF, CF, OF, EM, CMP, MIE, PRV). \\
-\textbf{SP} & 129, 130 & \texttt{0x81, 0x82} & \texttt{sp\_lo}, \texttt{sp\_hi} (\texttt{sp}) & Hardware Stack Pointer (129: \texttt{SP[15:0]}, 130: \texttt{SP[31:16]}). \\
+\textbf{FREG\_LO} & 128 & \texttt{0x80} & \texttt{freg.l} (\texttt{freg\_lo}) & Lower 16-bit Flags (ZF, CF, OF, EM, CMP, MIE, DWR, PRV, AIP). \\
+\textbf{SP} & 129, 130 & \texttt{0x81, 0x82} & \texttt{sp\_lo}, \texttt{sp\_hi} & Hardware Stack Pointer (129: \texttt{SP[15:0]}, 130: \texttt{SP[31:16]}). \\
 \textbf{PTREG} & 131, 132 & \texttt{0x83, 0x84} & \texttt{ptreg\_lo}, \texttt{ptreg\_hi} & Streaming Base Pointer (131: \texttt{PT[15:0]}, 132: \texttt{PT[31:16]}). \\
-\textbf{Reserved} & 133--255 & \texttt{0x85--0xFF} & --- & 123 Reserved cells for hardware expansions. \\
+\textbf{FREG\_HI} & 133 & \texttt{0x85} & \texttt{freg.h} (\texttt{freg\_hi}) & Upper 16-bit Extended Flags (\texttt{WWR}, \texttt{PCE}, IRQ enables). \\
+\textbf{Reserved} & 134--255 & \texttt{0x86--0xFF} & --- & 122 Reserved cells for hardware expansions. \\
 \bottomrule
 \end{tabularx}
 \end{minipage}
@@ -3221,38 +3557,102 @@ The \texttt{MSP} instruction provides dedicated bitwise masking and flag togglin
         \textbf{Length:} 2 or 4 bytes &
         \textbf{Operands:} 1 or 2 &
         \textbf{Mode:} Supervisor / User &
-        \textbf{Flags affected:} Modifies \texttt{FREG} when Cell=128; otherwise preserved
+        \textbf{Flags affected:} Modifies \texttt{FREG} when Cell=128/133; otherwise preserved
     \end{tabularx}
 \end{tcolorbox}
 
-\begin{examplebox}[title={Usage Example (LIM2 Assembly)}]
+\begin{examplebox}[title={Native Machine-Level Assembly Examples (Sequential 16-Bit Cell Loading \& R7 Bridge)}]
 \begin{limasm}
-; 1. Flags Register FREG (Cell 128) - without $ and without 7
-MSP.ld      freg, 0x1800                    ; Supervisor mode (PRV=1), AIP=1
-MSP.onb     freg, 0x0200                    ; Turn ON Master Interrupts (MIE = bit 9)
-MSP.offb    freg, 0x0200                    ; Turn OFF Master Interrupts (MIE = bit 9)
+; --- 1. Direct 16-bit Flags Control (Cell 0x80 = freg.l, Cell 0x85 = freg.h) ---
+MSP.ld   freg.l, 0x1800         ; Cell 0x80 <- 0x1800 (PRV=1, AIP=1, DWR=0)
+MSP.onb  freg.l, 0x0200         ; Cell 0x80 |= 0x0200 (Enable MIE, bit 9)
+MSP.offb freg.l, 0x0200         ; Cell 0x80 &= ~0x0200 (Disable MIE, bit 9)
+MSP.onb  freg.h, 0x0001         ; Cell 0x85 |= 0x0001 (Enable WWR, bit 16)
 
-; 2. Stack pointer (sp) and Streaming Pointer register (ptreg)
-MSP.ld      sp, 0x0007FFFC                  ; Automatically expands into sp_lo=129 and sp_hi=130
-MSP.ld      ptreg, 0x0001A000               ; Automatically expands into ptreg_lo=131 and ptreg_hi=132
+; --- 2. Native Sequential 32-bit SP Load: SP = 0x0007FFFC (Cells 0x81, 0x82) ---
+MSP.ld   sp_lo, 0xFFFC          ; Cell 0x81 (129) <- 0xFFFC  (SP[15:0])
+MSP.ld   sp_hi, 0x0007          ; Cell 0x82 (130) <- 0x0007  (SP[31:16])
 
-; 3. Interrupt Vector IR0
-MSP.ld      ir0, 0x00005000                 ; Expands into ir0_lo (cell 0) and ir0_hi (cell 1)
+; --- 3. Native Sequential 32-bit PTREG Load: PTREG = 0x0001A000 (Cells 0x83, 0x84) ---
+MSP.ld   ptreg_lo, 0xA000       ; Cell 0x83 (131) <- 0xA000  (PT[15:0])
+MSP.ld   ptreg_hi, 0x0001       ; Cell 0x84 (132) <- 0x0001  (PT[31:16])
 
-; 4. Fast exchange with General-Purpose Register R7 (2 bytes each: MSP.str and MSP.ldr)
-MSP.str     freg                            ; R7 = FREG (save flags state)
-PUSH        R7                              ; Push saved flags onto stack
-MSP.ldr     freg                            ; Restore FREG from R7
+; --- 4. Native Sequential 32-bit Vector IR0 Load: IR0 = 0x00005000 (Cells 0x00, 0x01) ---
+MSP.ld   ir0_lo, 0x5000         ; Cell 0x00 (0)   <- 0x5000  (IR0[15:0])
+MSP.ld   ir0_hi, 0x0000         ; Cell 0x01 (1)   <- 0x0000  (IR0[31:16])
+
+; --- 5. Native 2-Byte R7 Bridge: Save/Restore freg.l Across Stack ---
+MSP.str  freg.l                 ; R7 <- Cell 0x80 (2 bytes: D2 80)
+PUSH     R7                     ; Push R7 onto stack (1 byte: B7)
+POP      R7                     ; Pop saved flags into R7 (1 byte: BF)
+MSP.ldr  freg.l                 ; Cell 0x80 <- R7 (2 bytes: D1 80)
+
+; --- 6. Native Dynamic 32-bit Load into PTREG from GPR Pair (R1:R0) via R7 ---
+LRR      R7, R0                 ; R7 <- R0 (low 16 bits of pointer)
+MSP.ldr  ptreg_lo               ; Cell 0x83 <- R7 (PT[15:0])
+LRR      R7, R1                 ; R7 <- R1 (high 16 bits of pointer)
+MSP.ldr  ptreg_hi               ; Cell 0x84 <- R7 (PT[31:16])
 \end{limasm}
-\vspace{1.5mm}
+\vspace{1mm}
 \footnotesize\color{limmuted}
-\textbf{Operational Notes:} The unified \texttt{MSP} architecture provides clean mnemonic syntax without requiring special prefixes. Register \texttt{R7} serves as the hardware gateway for 2-byte transfers via \texttt{MSP.ldr} and \texttt{MSP.str}.
+\textbf{Note on Assembler Macros vs. Native Encoding:} Numeric cell IDs (e.g.\ \texttt{MSP.ld 0x81, 0xFFFC}) and cell mnemonics (\texttt{MSP.ld sp\_lo, 0xFFFC}) assemble identically 1:1 to a single 4-byte machine instruction. High-level 32-bit shorthand (such as \texttt{MSP.ld sp, 0x0007FFFC}) is strictly an assembler convenience macro that expands into the exact two sequential 4-byte instructions shown above (\texttt{D0 81 FC FF} followed by \texttt{D0 82 07 00}).
 \end{examplebox}
+
+\subsubsection*{Verified Machine-Code Hex and Binary Byte Dump (Native MSP Stream)}
+Each row below corresponds 1:1 to the native assembly stream above. Byte 0 encodes \texttt{[7:3]=11010} (opcode \texttt{MSP}) and \texttt{[2:0]=sub\_op}; Byte 1 is the 8-bit \texttt{REG\_ID}; Bytes 2--3 carry the 16-bit Little-Endian immediate (\texttt{imm\_lo}, \texttt{imm\_hi}) for 4-byte forms.
+
+\vspace{1mm}
+{\noindent\scriptsize\ttfamily\setlength{\tabcolsep}{4pt}%
+\renewcommand{\arraystretch}{1.04}%
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{\textsf{Off}}} & \textcolor{white}{\textbf{\textsf{Native Instruction}}} & \textcolor{white}{\textbf{\textsf{Hex Dump}}} & \textcolor{white}{\textbf{\textsf{Binary Byte Dump (B0 B1 [B2 B3])}}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+0x00 & MSP.ld   freg.l, 0x1800   & \textbf{D0 80 00 18} & 11010000 10000000 00000000 00011000 \\
+0x04 & MSP.onb  freg.l, 0x0200   & \textbf{D6 80 00 02} & 11010110 10000000 00000000 00000010 \\
+0x08 & MSP.offb freg.l, 0x0200   & \textbf{D7 80 00 02} & 11010111 10000000 00000000 00000010 \\
+0x0C & MSP.onb  freg.h, 0x0001   & \textbf{D6 85 01 00} & 11010110 10000101 00000001 00000000 \\
+0x10 & MSP.ld   sp\_lo, 0xFFFC    & \textbf{D0 81 FC FF} & 11010000 10000001 11111100 11111111 \\
+0x14 & MSP.ld   sp\_hi, 0x0007    & \textbf{D0 82 07 00} & 11010000 10000010 00000111 00000000 \\
+0x18 & MSP.ld   ptreg\_lo, 0xA000 & \textbf{D0 83 00 A0} & 11010000 10000011 00000000 10100000 \\
+0x1C & MSP.ld   ptreg\_hi, 0x0001 & \textbf{D0 84 01 00} & 11010000 10000100 00000001 00000000 \\
+0x20 & MSP.ld   ir0\_lo, 0x5000   & \textbf{D0 00 00 50} & 11010000 00000000 00000000 01010000 \\
+0x24 & MSP.ld   ir0\_hi, 0x0000   & \textbf{D0 01 00 00} & 11010000 00000001 00000000 00000000 \\
+0x28 & MSP.str  freg.l           & \textbf{D2 80}       & 11010010 10000000 \\
+0x2A & PUSH     R7               & \textbf{B7}          & 10110111 \\
+0x2B & POP      R7               & \textbf{BF}          & 10111111 \\
+0x2C & MSP.ldr  freg.l           & \textbf{D1 80}       & 11010001 10000000 \\
+0x2E & LRR      R7, R0           & \textbf{3F 00}       & 00111111 00000000 \\
+0x30 & MSP.ldr  ptreg\_lo         & \textbf{D1 83}       & 11010001 10000011 \\
+0x32 & LRR      R7, R1           & \textbf{3F 20}       & 00111111 00100000 \\
+0x34 & MSP.ldr  ptreg\_hi         & \textbf{D1 84}       & 11010001 10000100 \\
+\bottomrule
+\end{tabularx}
+}
+
+\vspace{1.5mm}
+\begin{tcolorbox}[
+    enhanced,
+    colback=limcard,
+    colframe=limborder,
+    boxrule=0.6pt,
+    arc=3pt,
+    left=8pt,right=8pt,top=4pt,bottom=4pt
+]
+\scriptsize\ttfamily
+\textbf{\textsf{\color{limdark}Contiguous Machine-Code ROM Image Dump (54 bytes, 0x0000--0x0035):}}\\[2pt]
+0000: D0 80 00 18 D6 80 00 02 D7 80 00 02 D6 85 01 00\\
+0010: D0 81 FC FF D0 82 07 00 D0 83 00 A0 D0 84 01 00\\
+0020: D0 00 00 50 D0 01 00 00 D2 80 B7 BF D1 80 3F 00\\
+0030: D1 83 3F 20 D1 84
+\end{tcolorbox}
 
 % ------------------------------------------------------------------------------
 % 11011: MOD
 % ------------------------------------------------------------------------------
-\instructionpage{11011}{MOD}{Arithmetic}{Integer modulo computation (remainder of division).}
+\instructionpage{11011}{MOD}{Arithmetic}{Multi-cycle iterative Radix-2 integer modulo (16 ALU cycles, 18 total; remainder of division).}
 \vspace{-1mm}\noindent{\footnotesize\bfseries\color{limdark}Instruction Format Diagram}\par\vspace{1mm}
 \begin{instructiondiagram}
     \begin{bytefield}[bitwidth=2.4em, endianness=big]{8}
@@ -3266,10 +3666,10 @@ MSP.ldr     freg                            ; Restore FREG from R7
 \end{instructiondiagram}
 
 \begin{instructiondesc}[title={Detailed Description and Microcode Semantics},top=2pt,bottom=2pt]
-The \texttt{MOD} (Modulo) instruction calculates the integer remainder from dividing two 16-bit operands:
+The \texttt{MOD} (Modulo) instruction calculates the exact integer remainder from dividing two 16-bit operands:
 \begin{itemize}[leftmargin=8pt,itemsep=0.4pt,topsep=0.4pt,parsep=0pt]
-    \item \textbf{Data Path and ALU:} Divides the first operand \texttt{Operand 0} ($A$) by the second operand \texttt{Operand 1} ($B$) and writes the remainder into \texttt{Target} (\(\texttt{Target} \leftarrow \texttt{Operand 0} \pmod{\texttt{Operand 1}}\)).
-    \item \textbf{Division by Zero (Error Math):} Upon division by zero (\(\texttt{Operand 1} = 0\)), the ALU asserts error flag \texttt{EM=1} (bit 3 of \texttt{FREG}) and sets zero flag \texttt{ZF=1}. Register \texttt{Target} receives \texttt{0x0000}, and execution traps to ISR Vector 1.
+    \item \textbf{Data Path and Iterative Radix-2 Microcode (16 ALU Cycles, 18 Total):} Shares the strictly deterministic multi-cycle iterative Radix-2 shift-and-subtract divider unit with \texttt{DIV} (2-byte BIU fetch + 16 shift/subtract iterations while the BIU holds the external bus idle, avoiding any combinational critical path or reciprocal approximation error). Divides \texttt{Operand 0} ($A$) by \texttt{Operand 1} ($B$) and writes the exact remainder into \texttt{Target} (\(\texttt{Target} \leftarrow \texttt{Operand 0} \pmod{\texttt{Operand 1}}\)), while latching the quotient into \texttt{ALU\_RESIDUAL}.
+    \item \textbf{Division by Zero (Error Math):} Upon division by zero (\(\texttt{Operand 1} = 0\)), the ALU asserts error flag \texttt{EM=1} (bit 3 of \texttt{FREG}) and sets zero flag \texttt{ZF=1}. Register \texttt{Target} receives \texttt{0x0000}, and execution traps unconditionally to ISR Vector 1 (\texttt{INT\_VEC1}).
     \item \textbf{Zero Flag (ZF):} If the remainder is zero (exact divisibility), flag \texttt{ZF=1} is asserted in hardware. This enables efficient parity and divisibility checks in pairing with \texttt{JZ}/\texttt{JNZ}.
 \end{itemize}
 \end{instructiondesc}
@@ -3286,7 +3686,7 @@ The \texttt{MOD} (Modulo) instruction calculates the integer remainder from divi
     \noindent
     \begin{tabularx}{\textwidth}{@{}l l l X@{}}
         \textbf{Length:} 2 bytes &
-        \textbf{Operands:} 3 &
+        \textbf{Latency:} 18 cycles (2 fetch + 16 Radix-2) &
         \textbf{Mode:} User / Supervisor &
         \textbf{Flags affected:} \texttt{ZF} (if remainder is 0), \texttt{EM} (on division by 0)
     \end{tabularx}
@@ -3328,8 +3728,8 @@ JZ   IsEven                 ; Branch if divisible without remainder
 \begin{instructiondesc}[title={Detailed Description and Microcode Semantics},top=4pt,bottom=4pt]
 The \texttt{INT} (Interrupt) instruction programmatically invokes a system interrupt service routine:
 \begin{itemize}
-    \item \textbf{Data Path and Stack:} Saves the current 32-bit program counter \texttt{PC} (address of the instruction following \texttt{INT}) onto the hardware stack: \texttt{SP} is decremented by 4 bytes (\(\text{SP} \leftarrow \text{SP} - 4\)), and the return address is written to the stack top (\([\text{SP}] \leftarrow \text{PC}\), Little-Endian).
-    \item \textbf{Vector Branching:} Lower 4 bits \([3:0]\) of the second instruction byte specify the interrupt vector number from \(0\) to \(15\) (\texttt{IR0}--\texttt{IR15}). The program counter is loaded from the vector register: \(\text{PC} \leftarrow \text{INT\_VEC}[\text{Vector}]\). Bits \([7:4]\) of the second byte are ignored.
+    \item \textbf{Data Path and Stack:} Saves the current 32-bit program counter \texttt{PC} (address of the instruction following \texttt{INT}) onto the hardware stack: \texttt{SP} is decremented by 4 bytes (\(\text{SP} \leftarrow \text{SP} - 4\)), and the BIU writes the 4-byte return address to the stack top in 4 consecutive byte-write cycles over \texttt{D0--D7} (\([\text{SP}] \leftarrow \text{PC}\), Little-Endian).
+    \item \textbf{Vector Branching:} Lower 4 bits \([3:0]\) of the second instruction byte specify the interrupt vector number from \(0\) to \(15\) (\texttt{IR0}--\texttt{IR15}). The program counter is loaded from the vector register: \(\text{PC} \leftarrow \text{INT\_VEC}[\text{Vector}]\). In particular, \texttt{INT 0} branches through \texttt{INT\_VEC0} (unlike the hardware \texttt{RESET} pin, which clears \texttt{PC} directly to \texttt{0x00000000}). Bits \([7:4]\) of the second byte are ignored.
     \item \textbf{Flags and Priority:} The \texttt{INTR} status bit (bit 15 of \texttt{FREG}) is asserted to \textbf{1}, locking out nested hardware interrupts. Software interrupts execute unconditionally regardless of the master mask flag \texttt{MIE}.
 \end{itemize}
 \end{instructiondesc}
@@ -3356,7 +3756,7 @@ The \texttt{INT} (Interrupt) instruction programmatically invokes a system inter
 \begin{limasm}
 ; Invoke OS system service / interrupt IR1:
 INT  1                      ; Push PC to stack, jump to INT_VEC1
-; Software trigger of timer ISR 0:
+; Software reset / Vector 0 trap (jumps via INT_VEC0):
 INT  0                      ; Push PC to stack, jump to INT_VEC0
 \end{limasm}
 \vspace{1mm}
@@ -3564,15 +3964,15 @@ LMR  \reg0, [\regPTREG]     ; Read received data immediately upon wake-up
 The LIM2 processor implements a strictly deterministic mechanism for servicing software and hardware interrupts, as well as internal core exception traps (Faults). The architecture defines \textbf{16 system vectors} (\texttt{INT\_VEC0}--\texttt{INT\_VEC15}), each holding an independent 32-bit physical entry address for its corresponding Interrupt Service Routine (ISR).
 
 \begin{archcallout}[title={Hardware Interrupt Trap Sequence (Trap Cycle)}]
-Upon occurrence of an external hardware event, trigger of an internal core exception, or execution of the \texttt{INT n} instruction, the processor executes the following hardware actions within 2 machine cycles:
+Upon occurrence of an external hardware event, trigger of an internal core exception, or execution of the \texttt{INT n} instruction, the processor executes the following atomic microcoded trap sequence (with the BIU performing 4 consecutive byte-write cycles on \texttt{D0--D7} for the 32-bit \texttt{PC}, each observing \texttt{RF} when \texttt{DWR=0}):
 \begin{enumerate}
-    \item \textbf{Pushing Return Address to Stack:} The current value of the program counter \texttt{PC} (pointing to the subsequent instruction) is pushed onto the top of the hardware stack:
+    \item \textbf{Pushing Return Address to Stack:} The current value of the program counter \texttt{PC} (pointing to the subsequent instruction) is pushed onto the top of the hardware stack via 4 consecutive BIU byte writes:
     \[
     \texttt{SP} \leftarrow \texttt{SP} - 4, \quad [\texttt{SP}] \leftarrow \texttt{PC} \quad (\text{Little-Endian})
     \]
     \item \textbf{Nested Interrupt Lockout:} The hardware status bit \texttt{INTR} (bit 15 of register \texttt{FREG}) is automatically asserted to \textbf{1}. This prevents race conditions and stack frame corruption from nested interrupt requests.
     \item \textbf{Target Vector Vectoring:} The program counter \texttt{PC} is forcibly loaded with the target entry address from the system vector register: \(\texttt{PC} \leftarrow \texttt{INT\_VEC}[n]\).
-    \item \textbf{Return from Interrupt:} Termination of the ISR is performed by executing the \texttt{RET} instruction. It pops the return address from the top of the stack (\(\texttt{PC} \leftarrow [\texttt{SP}], \ \texttt{SP} \leftarrow \texttt{SP} + 4\)) and automatically clears the \texttt{INTR} flag back to \textbf{0}, re-enabling interrupt servicing.
+    \item \textbf{Return from Interrupt:} Termination of the ISR is performed by executing the \texttt{RET} instruction. It pops the 32-bit return address from the top of the stack via 4 consecutive BIU byte reads (\(\texttt{PC} \leftarrow [\texttt{SP}], \ \texttt{SP} \leftarrow \texttt{SP} + 4\)) and automatically clears the \texttt{INTR} flag back to \textbf{0}, re-enabling interrupt servicing.
 \end{enumerate}
 \end{archcallout}
 
@@ -3580,7 +3980,7 @@ Upon occurrence of an external hardware event, trigger of an internal core excep
 
 \subsection{Vector Table and Core Exceptions}
 
-At power-on, all 16 vectors are initialized to zero (\texttt{0x00000000}). The operating system or primary bootloader configures them during early startup using \texttt{MSP.ld} instructions. The LIM2 architecture strictly partitions the first 8 vectors for internal core hardware exceptions, while allocating vectors 8--15 entirely for operating system services:
+At power-on, all 16 vectors are initialized to zero (\texttt{0x00000000}). Hardware \texttt{RESET} directly resets \(\texttt{PC} \leftarrow \texttt{0x00000000}\) without consulting \texttt{INT\_VEC0}; the operating system or primary bootloader configures all 16 vectors during early startup using \texttt{MSP.ld} instructions. The LIM2 architecture partitions the first 8 vectors for software reset and internal core hardware exceptions, while allocating vectors 8--15 for operating system services and hardware timers:
 
 \vspace{1mm}
 \noindent
@@ -3595,7 +3995,7 @@ At power-on, all 16 vectors are initialized to zero (\texttt{0x00000000}). The o
 \textcolor{white}{\textbf{No.}} & \textcolor{white}{\textbf{Vector}} & \textcolor{white}{\textbf{Mnemonic}} & \textcolor{white}{\textbf{Class}} & \textcolor{white}{\textbf{Source and Functional Description}} \\
 \midrule
 \rowcolors{2}{limroweven}{white}
-0 & \texttt{0x00} & \textbf{\texttt{RESET}} & System Boot & Hardware reset and core cold-boot entry point. \\
+0 & \texttt{0x00} & \textbf{\texttt{SW\_RESET}} & Software Trap & Software \texttt{INT 0} entry (\texttt{INT\_VEC0}); hardware \texttt{RESET} sets \texttt{PC = 0x00000000} directly. \\
 1 & \texttt{0x01} & \textbf{\texttt{DIV\_ZERO}} & Math Fault & Division by zero during \texttt{DIV} or \texttt{MOD} execution (\texttt{EM}=1). \\
 2 & \texttt{0x02} & \textbf{\texttt{ILLEGAL\_OP}} & Core Fault & Attempt to execute undefined opcode or illegal operand mode. \\
 3 & \texttt{0x03} & \textbf{\texttt{PROT\_FAULT}} & Security Fault & Violation of \texttt{PZV} zones or User-mode access beyond \texttt{MEM\_VEC}. \\
@@ -3618,7 +4018,8 @@ At power-on, all 16 vectors are initialized to zero (\texttt{0x00000000}). The o
 
 \subsection{Partitioning of Core Faults, Software Interrupts, and Hardware Timers}
 \begin{itemize}[leftmargin=10pt,itemsep=1.5pt,topsep=1pt,parsep=0pt]
-    \item \textbf{Vectors 0--7 (Internal Core Events and Faults):} Reserved by hardware for critical processor events, arithmetic faults, memory protection, and bus timeout. They are triggered unconditionally by hardware, irrespective of the master mask flag \texttt{MIE}.
+    \item \textbf{Vector 0 vs. Hardware \texttt{RESET}:} For minimal silicon complexity, asserting the hardware \texttt{RESET} pin clears \texttt{PC} directly to \texttt{0x00000000} without reading \texttt{INT\_VEC0}. Vector 0 (\texttt{INT\_VEC0}) is entered exclusively via the software \texttt{INT 0} instruction (e.g., to invoke a configurable warm-reset or soft-reboot handler).
+    \item \textbf{Vectors 1--7 (Internal Core Events and Faults):} Reserved by hardware for critical processor events, arithmetic faults, memory protection, and bus timeout. They are triggered unconditionally by hardware, irrespective of the master mask flag \texttt{MIE}.
     \item \textbf{Vectors 8--11 (Operating System Software Services):} Freely defined by the OS architect to implement system call APIs, device drivers, and user services. Invoked programmatically via the \texttt{INT n} instruction.
     \item \textbf{Vectors 12--15 (Dedicated Core Hardware Timers):} Static vector assignments for the four hardware timers: IRQ 12 (Timer 1 match / real-time tick), IRQ 13 (Timer 2 periodic reload), IRQ 14 (Timer 3 one-shot expiration), and IRQ 15 (Timer 4 instruction quantum scheduler preemption).
 \end{itemize}
@@ -3640,8 +4041,9 @@ The only assumption made by the processor core upon de-assertion of the \texttt{
 \textbf{Executable primary bootloader instructions reside at physical address \texttt{0x00000000}.}
 \end{center}
 \begin{itemize}[leftmargin=10pt,itemsep=1pt,topsep=1pt,parsep=0pt]
+    \item \textbf{Direct Hardware Reset vs. \texttt{INT\_VEC0}:} Asserting \texttt{RESET} clears \texttt{PC} directly to \texttt{0x00000000} in hardware without performing a vector table lookup. Interrupt vector \texttt{INT\_VEC0} is never read by hardware reset; it serves exclusively as the branch target for software \texttt{INT 0} instructions once initialized by startup code.
     \item \textbf{Arbitrary Boot Media:} What physically resides at \texttt{0x00000000} is strictly up to the board designer. It may be an inexpensive 512-byte EEPROM with a tiny hardware loader, serial Flash, battery-backed static RAM, or system memory preloaded by an in-circuit debugger.
-    \item \textbf{Direct Execution from Primary Media:} Upon reset, the core immediately begins fetching instructions directly from \texttt{0x00000000}. If the boot media is slow, the processor transparently executes bus wait cycles (via \texttt{RF} pin with \texttt{DWR=0}). This represents a deliberate engineering trade-off: maximal silicon simplicity in exchange for unbounded architectural flexibility.
+    \item \textbf{Direct Execution from Primary Media:} Upon reset, the core immediately begins fetching instructions directly from \texttt{0x00000000} over the 8-bit external data bus (\texttt{D0--D7}). If the boot media is slow, the BIU transparently executes per-byte bus wait cycles (holding via \texttt{RF} pin with \texttt{DWR=0}). This represents a deliberate engineering trade-off: maximal silicon simplicity in exchange for unbounded architectural flexibility.
     \item \textbf{Self-Configuring Platform:} The bootloader code organizes the machine environment: it knows the physical location of RAM (whether at \texttt{0x00001000}, \texttt{0x20000000}, or elsewhere), initializes the stack pointer \texttt{SP}, populates interrupt vectors, relocates itself into fast RAM if necessary, or directly boots the operating system.
 \end{itemize}
 \end{archcallout}
@@ -3664,6 +4066,27 @@ Because memory topology is completely flexible, the core incorporates no hardwir
 \begin{itemize}[leftmargin=10pt,itemsep=1pt,topsep=1pt,parsep=0pt]
     \item \textbf{7 Supervisor Windows (\texttt{PZV\_VEC}):} Address intervals \([\texttt{PZV\_VEC}_{2k} \dots \texttt{PZV\_VEC}_{2k+1}]\). Elevation to supervisor mode (\(\texttt{PRV}=1\)) is permitted only if the current program counter \texttt{PC} falls within one of these windows. An unauthorized attempt to elevate privileges outside these zones triggers a \texttt{PROT\_FAULT} exception (Vector 3).
     \item \textbf{User RAM Boundaries (\texttt{MEM\_VEC}):} In user mode (\(\texttt{PRV}=0\)), all memory references are strictly confined to the range \([\texttt{MEM\_VEC\_START} \dots \texttt{MEM\_VEC\_END}]\). Any out-of-bounds access immediately faults with \texttt{PROT\_FAULT}, safeguarding device registers and kernel code.
+\end{itemize}
+
+\subsection{Paged Memory Architecture with Hardware Page Cache (\texttt{CachedRAMDevice})}
+To bridge the bandwidth and latency gap between high-frequency execution pipelines and slower bulk storage (DRAM, Flash, serial EEPROMs), the platform provides a hardware-modeled \textbf{Paged Memory Architecture with integrated Page Cache} (\texttt{CachedRAMDevice}):
+\begin{itemize}[leftmargin=10pt,itemsep=1pt,topsep=1pt,parsep=0pt]
+    \item \textbf{Configurable Page Geometry (\texttt{page\_size}):} Physical memory is organized into uniform pages (e.g., 64~B, 256~B, 1024~B, or 4096~B). Upon any bus reference, the memory controller calculates the page index: \(\text{Page} = \text{Offset} / \text{page\_size}\).
+    \item \textbf{Zero-Cycle Cache Hit:} If the addressed byte falls within the currently loaded cache frame, the hardware signals instant readiness (\(\texttt{RF}=1\)) with zero wait states (\(\text{hit\_latency}=0\)), delivering single-cycle data transfers directly from local SRAM latches.
+    \item \textbf{Deterministic Cache Miss Penalty (\(\text{miss\_latency}\)):} When referencing an unbuffered page, the controller de-asserts \(\texttt{RF}=0\), holding the CPU bus interface in wait states while it streams the entire page into the cache buffer. Once the transfer completes, \(\texttt{RF}\) returns to 1.
+    \item \textbf{Configurable Write Policies:}
+    \begin{itemize}[leftmargin=10pt,itemsep=1pt]
+        \item \textbf{Write-Through (Default):} Every memory write updates the cache line and is immediately propagated to the backing storage.
+        \item \textbf{Write-Back:} Writes modify the cached page frame and assert a hardware \texttt{dirty} flag. The frame is written back to main memory only upon eviction when a cache miss forces a new page load.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Deterministic Wait-on-Write Handshake (\texttt{WWR} Flag)}
+Writing to autonomous external hardware controllers (e.g., SPI shift registers, display matrix controllers, UART FIFOs, motor drivers) often demands precise cycle synchronization:
+\begin{itemize}[leftmargin=10pt,itemsep=1pt,topsep=1pt,parsep=0pt]
+    \item \textbf{Hardware Bit 16 (\texttt{WWR}) of \texttt{FREG}:} By setting \(\texttt{WWR}=1\) (configured via \texttt{MSP.onb freg.h, 0x0001}), the software directs the core to enforce strict completion handshaking on external I/O.
+    \item \textbf{RAM Bypass:} Writes directed into system RAM (\([\texttt{MEM\_ENTRY} \dots \texttt{MEM\_END}]\)) bypass the wait state logic and proceed at full processor speed.
+    \item \textbf{External Device Handshaking:} When executing an \texttt{LRM} store instruction targeting any MMIO address \textbf{outside RAM}, the processor core halts pipeline advance and monitors the device ready flag (\(\texttt{RF}\)). The CPU advances to the subsequent instruction only after the external controller asserts \(\texttt{RF}=1\), preventing FIFO overruns and bus race conditions without requiring polling loops.
 \end{itemize}
 
 % ==============================================================================
@@ -3692,47 +4115,47 @@ Software engineering on the LIM2 platform adheres to a well-defined register mod
 
 \clearpage
 
-\subsection{Example 1: Complete System Cold-Boot Initialization (Startup / Bootloader)}
+\subsection{Example 1: Complete System Cold-Boot Initialization (Native Cell-Level MSP)}
 
-Upon reset, the processor begins execution at address \texttt{0x00000000} in supervisor mode (\texttt{PRV=1}). The early initialization code (BIOS) configures the core environment, populates interrupt vectors, establishes User RAM boundaries, and transitions execution to the user application.
+Upon hardware \texttt{RESET}, the processor clears \texttt{PC} directly to \texttt{0x00000000} in supervisor mode (\texttt{PRV=1}). The early initialization code configures \texttt{SP}, interrupt vectors, Privilege Zone 0, User RAM boundaries, and \texttt{FREG.L} using \textbf{native sequential 16-bit cell-by-cell \texttt{MSP} instructions} (\texttt{\_lo} cell followed by \texttt{\_hi} cell), matching the exact machine instructions executed in silicon:
 
-\begin{examplebox}[title={Listing: Cold Boot and Hardware Initialization (startup.asm)},top=2.5pt,bottom=2.5pt,unbreakable]
+\begin{examplebox}[title={Listing: Cold Boot and Native Sequential Hardware Initialization (startup.asm)},top=2.5pt,bottom=2.5pt]
 \begin{limasm}
 ; ==============================================================================
-; SYSTEM RESET ENTRY POINT (RESET ENTRY)
+; SYSTEM RESET ENTRY POINT (0x00000000) -- NATIVE CELL-BY-CELL MSP SEQUENCE
 ; ==============================================================================
 Entry:
-    MSP.ld      \regSP, 0x0007FFFC          ; Initialize stack pointer (top of RAM 0x0007FFFC)
+    ; 1. Stack Pointer SP = 0x0007FFFC (Cells 0x81, 0x82):
+    MSP.ld      sp_lo, 0xFFFC               ; Cell 0x81 (129) <- 0xFFFC | D0 81 FC FF
+    MSP.ld      sp_hi, 0x0007               ; Cell 0x82 (130) <- 0x0007 | D0 82 07 00
 
-    ; Configure Interrupt Vector Table (INT_VEC0 - INT_VEC15):
-    MSP.ld      \regINT_VEC0, Entry         ; Vector 0: Master Reset / Reboot
-    MSP.ld      \regINT_VEC1, IsrDivZero    ; Vector 1: Divide by Zero Exception
-    MSP.ld      \regINT_VEC2, IsrIllegalOp  ; Vector 2: Undefined / Illegal Instruction
-    MSP.ld      \regINT_VEC3, IsrProtFault  ; Vector 3: Memory Protection / PZV Fault
-    MSP.ld      \regINT_VEC6, IsrTimer      ; Vector 6: Periodic System Timer Tick
-    MSP.ld      \regINT_VEC7, IsrDataReady  ; Vector 7: Peripheral Data Ready
-    MSP.ld      \regINT_VEC15, SyscallEntry ; Vector 15: Kernel System Call Dispatcher
+    ; 2. Interrupt Vectors (Sequential 16-bit Cell Loads, Fixed ISR Addresses):
+    MSP.ld      ir0_lo, 0x0000              ; Cell 0x00: Soft Reset Entry[15:0] (INT 0)
+    MSP.ld      ir0_hi, 0x0000              ; Cell 0x01: Soft Reset Entry[31:16]
+    MSP.ld      ir1_lo, 0x0200              ; Cell 0x02: IsrDivZero[15:0] (0x00000200)
+    MSP.ld      ir1_hi, 0x0000              ; Cell 0x03: IsrDivZero[31:16]
 
-    ; Configure Supervisor Zone PZV_0 (Kernel Space: 0x00000000 - 0x0000FFFF):
-    MSP.ld      \regPZV_VEC0_S, 0x00000000  ; Supervisor Zone 0 Start Address
-    MSP.ld      \regPZV_VEC0_E, 0x0000FFFF  ; Supervisor Zone 0 End Address
+    ; 3. Supervisor Zone PZV_0 = [0x00000000 .. 0x0000FFFF] (Cells 0x20..0x23):
+    MSP.ld      pz0_start_lo, 0x0000        ; Cell 0x20 <- 0x0000 | D0 20 00 00
+    MSP.ld      pz0_start_hi, 0x0000        ; Cell 0x21 <- 0x0000 | D0 21 00 00
+    MSP.ld      pz0_end_lo,   0xFFFF        ; Cell 0x22 <- 0xFFFF | D0 22 FF FF
+    MSP.ld      pz0_end_hi,   0x0000        ; Cell 0x23 <- 0x0000 | D0 23 00 00
 
-    ; Configure User RAM Space (User RAM: 0x00010000 - 0x00077FFF):
-    MSP.ld      \regMEM_VEC_S, 0x00010000   ; User RAM Start Boundary (64 KB)
-    MSP.ld      \regMEM_VEC_E, 0x00077FFF   ; User RAM End Boundary (~480 KB)
+    ; 4. User RAM Boundaries = [0x00010000 .. 0x00077FFF] (Cells 0x3C..0x3F):
+    MSP.ld      ram_base_lo,  0x0000        ; Cell 0x3C <- 0x0000 | D0 3C 00 00
+    MSP.ld      ram_base_hi,  0x0001        ; Cell 0x3D <- 0x0001 | D0 3D 01 00
+    MSP.ld      ram_limit_lo, 0x7FFF        ; Cell 0x3E <- 0x7FFF | D0 3E FF 7F
+    MSP.ld      ram_limit_hi, 0x0007        ; Cell 0x3F <- 0x0007 | D0 3F 07 00
 
-    ; Configure FREG: Auto-inc AIP=1, Interrupts MIE=1, Clock CLK=00:
-    MSP.ld      \regFREG, 0x1200            ; Load base template: AIP=1, MIE=1
-    MSP.and     \regFREG, 0xF7FF            ; Clear PRV bit (bit 11) -> Drop to User Mode
+    ; 5. FREG.L (Cell 0x80): Set PRV=1, AIP=1, MIE=1, then clear PRV -> User Mode:
+    MSP.ld      freg.l, 0x1A00              ; Cell 0x80 <- 0x1A00 | D0 80 00 1A
+    MSP.offb    freg.l, 0x0800              ; Cell 0x80 &= ~0x0800 (PRV=0) | D7 80 00 08
     JMP         UserEntry                   ; Jump to user application payload in RAM
 
-; ==============================================================================
-; USER SPACE PAYLOAD (USER SPACE APPLICATION)
-; ==============================================================================
 UserEntry:
-    LMR         \reg0, 0x00000005           ; \reg0 = 5 (dividend)
-    LMR         \reg1, 0x00000000           ; \reg1 = 0 (divisor)
-    DIV         \reg0, \reg1                ; Division by zero attempt -> Hardware trap to IsrDivZero!
+    LMR.w       \reg0, 0x0005               ; \reg0 = 5 (dividend)
+    LMR.w       \reg1, 0x0000               ; \reg1 = 0 (divisor)
+    DIV         \reg0, \reg0, \reg1         ; Division by zero -> 16-cycle ALU trap to ISR 1!
 
 AppLoop:
     HALT                                    ; Power-save wait for timer interrupt
@@ -3740,11 +4163,57 @@ AppLoop:
 \end{limasm}
 \end{examplebox}
 
+\vspace{1mm}
+{\noindent\scriptsize\ttfamily\setlength{\tabcolsep}{4pt}%
+\renewcommand{\arraystretch}{1.02}%
+\begin{tabularx}{\linewidth}{@{} l l l X @{}}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{\textsf{Off}}} & \textcolor{white}{\textbf{\textsf{Cold-Boot Native MSP Instruction}}} & \textcolor{white}{\textbf{\textsf{Hex Dump}}} & \textcolor{white}{\textbf{\textsf{Binary Byte Dump (B0 B1 B2 B3)}}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+0x00 & MSP.ld   sp\_lo, 0xFFFC        & \textbf{D0 81 FC FF} & 11010000 10000001 11111100 11111111 \\
+0x04 & MSP.ld   sp\_hi, 0x0007        & \textbf{D0 82 07 00} & 11010000 10000010 00000111 00000000 \\
+0x08 & MSP.ld   ir0\_lo, 0x0000       & \textbf{D0 00 00 00} & 11010000 00000000 00000000 00000000 \\
+0x0C & MSP.ld   ir0\_hi, 0x0000       & \textbf{D0 01 00 00} & 11010000 00000001 00000000 00000000 \\
+0x10 & MSP.ld   ir1\_lo, 0x0200       & \textbf{D0 02 00 02} & 11010000 00000010 00000000 00000010 \\
+0x14 & MSP.ld   ir1\_hi, 0x0000       & \textbf{D0 03 00 00} & 11010000 00000011 00000000 00000000 \\
+0x18 & MSP.ld   pz0\_start\_lo, 0x0000 & \textbf{D0 20 00 00} & 11010000 00100000 00000000 00000000 \\
+0x1C & MSP.ld   pz0\_start\_hi, 0x0000 & \textbf{D0 21 00 00} & 11010000 00100001 00000000 00000000 \\
+0x20 & MSP.ld   pz0\_end\_lo, 0xFFFF   & \textbf{D0 22 FF FF} & 11010000 00100010 11111111 11111111 \\
+0x24 & MSP.ld   pz0\_end\_hi, 0x0000   & \textbf{D0 23 00 00} & 11010000 00100011 00000000 00000000 \\
+0x28 & MSP.ld   ram\_base\_lo, 0x0000  & \textbf{D0 3C 00 00} & 11010000 00111100 00000000 00000000 \\
+0x2C & MSP.ld   ram\_base\_hi, 0x0001  & \textbf{D0 3D 01 00} & 11010000 00111101 00000001 00000000 \\
+0x30 & MSP.ld   ram\_limit\_lo, 0x7FFF & \textbf{D0 3E FF 7F} & 11010000 00111110 11111111 01111111 \\
+0x34 & MSP.ld   ram\_limit\_hi, 0x0007 & \textbf{D0 3F 07 00} & 11010000 00111111 00000111 00000000 \\
+0x38 & MSP.ld   freg.l, 0x1A00       & \textbf{D0 80 00 1A} & 11010000 10000000 00000000 00011010 \\
+0x3C & MSP.offb freg.l, 0x0800       & \textbf{D7 80 00 08} & 11010111 10000000 00000000 00001000 \\
+\bottomrule
+\end{tabularx}
+}
+
+\vspace{1mm}
+\begin{tcolorbox}[
+    enhanced,
+    colback=limcard,
+    colframe=limborder,
+    boxrule=0.6pt,
+    arc=3pt,
+    left=8pt,right=8pt,top=3.5pt,bottom=3.5pt
+]
+\scriptsize\ttfamily
+\textbf{\textsf{\color{limdark}Cold-Boot MSP Block ROM Image (64 bytes, 0x0000--0x003F):}}\\[2pt]
+0000: D0 81 FC FF D0 82 07 00 D0 00 00 00 D0 01 00 00\\
+0010: D0 02 00 02 D0 03 00 00 D0 20 00 00 D0 21 00 00\\
+0020: D0 22 FF FF D0 23 00 00 D0 3C 00 00 D0 3D 01 00\\
+0030: D0 3E FF 7F D0 3F 07 00 D0 80 00 1A D7 80 00 08
+\end{tcolorbox}
+
 \clearpage
 
 \subsection{Example 2: Hardware Divide-by-Zero Exception Handler}
 
-When executing \texttt{DIV} or \texttt{MOD} with a zero divisor, the ALU asserts the math error flag \texttt{EM} (bit 3 of \texttt{FREG}) and vectors to \texttt{INT\_VEC1}. The handler resolves the fault state and returns control.
+When executing \texttt{DIV} or \texttt{MOD} with a zero divisor, the ALU asserts the math error flag \texttt{EM} (bit 3 of \texttt{FREG.L}, Cell \texttt{0x80}) and vectors to \texttt{INT\_VEC1}. The handler resolves the fault state and returns control.
 
 \begin{examplebox}[title={Listing: Divide-by-Zero Exception Handler (div\_zero.asm)},top=2.5pt,bottom=2.5pt,unbreakable]
 \begin{limasm}
@@ -3752,12 +4221,12 @@ When executing \texttt{DIV} or \texttt{MOD} with a zero divisor, the ALU asserts
 ; DIVIDE-BY-ZERO EXCEPTION HANDLER (ISR FOR VECTOR 1)
 ; ==============================================================================
 IsrDivZero:
-    PUSH        \reg0                       ; Preserve \reg0 on stack
-    PUSH        \reg1                       ; Preserve \reg1 on stack
-    LMR         \reg0, 0x0000FFFF           ; Set safe default fallback value (0xFFFF)
-    MSP.and     \regFREG, 0xFFF7            ; Clear EM flag (bit 3 of FREG) using AND mask
-    POP         \reg1                       ; Restore registers
-    POP         \reg0                       ;
+    PUSH        \reg0                       ; Preserve \reg0 on stack (1B: B0)
+    PUSH        \reg1                       ; Preserve \reg1 on stack (1B: B1)
+    LMR.w       \reg0, 0xFFFF               ; Set safe default fallback value (0xFFFF)
+    MSP.offb    freg.l, 0x0008              ; Clear EM bit 3 in Cell 0x80 | D7 80 08 00
+    POP         \reg1                       ; Restore registers (1B: B9)
+    POP         \reg0                       ; Restore registers (1B: B8)
     RET                                     ; Return to caller (clears INTR -> 0)
 \end{limasm}
 \end{examplebox}
@@ -3840,31 +4309,38 @@ SyscallExit:
 
 \clearpage
 
-\subsection{Example 5: High-Speed Memory Block Copy (Memcpy)}
+\subsection{Example 5: High-Speed Memory Block Copy (Native R7 Bridge for PTREG)}
 
-Leveraging the hardware auto-increment of the pointer register \texttt{PT} (\texttt{AIP = 1}), the LIM2 processor executes high-throughput streaming memory transfers.
+Leveraging the hardware auto-increment of the pointer register \texttt{PT} (\texttt{AIP = 1}), the LIM2 processor executes high-throughput streaming memory transfers. At the native machine-code level, general-purpose registers are transferred into and out of \texttt{PTREG} cells (\texttt{ptreg\_lo} = Cell \texttt{0x83}, \texttt{ptreg\_hi} = Cell \texttt{0x84}) strictly via the 2-byte \texttt{R7} bridge (\texttt{MSP.ldr} / \texttt{MSP.str}):
 
-\begin{examplebox}[title={Listing: Fast Memory Block Copy (memcpy.asm)},top=2.5pt,bottom=2.5pt,unbreakable]
+\begin{examplebox}[title={Listing: Fast Memory Block Copy Using Native R7-Bridge MSP (memcpy.asm)},top=2.5pt,bottom=2.5pt]
 \begin{limasm}
 ; ==============================================================================
-; MEMORY BLOCK COPY SUBROUTINE: Memcpy(Dest, Src, Count)
+; MEMORY BLOCK COPY SUBROUTINE: Memcpy(Dest_lo, Src_lo, Count) -- Bank 0 (PT_HI=0)
 ; Parameters:
-;   \reg0 - Destination address (Dest),      \reg1 - Source address (Src)
+;   \reg0 - Destination low 16-bit addr,   \reg1 - Source low 16-bit addr
 ;   \reg2 - Number of 16-bit words to copy (Count)
 ; ==============================================================================
 Memcpy:
-    LMR         \reg3, 0x00000000           ; \reg3 = 0
+    LMR.w       \reg3, 0x0000               ; \reg3 = 0
     CMP         \reg2, \reg3                ; Check if Count == 0
     JZ          MemcpyDone                  ; If Count == 0 -> exit early
+    MSP.ld      ptreg_hi, 0x0000            ; Cell 0x84 <- 0x0000 | D0 84 00 00
 
 CopyLoop:
-    MSP.ld      \regPTREG, \reg1            ; Set PT to source address
-    LMR         \reg4, [\regPTREG]          ; \reg4 = *Src (auto-increment PT += 2)
-    MSP.ld      \reg1, \regPTREG            ; Save updated Src address
+    ; --- Load Src into ptreg_lo via R7 bridge, read word (PT += 2), save back ---
+    LRR         \reg7, \reg1                ; R7 <- R1            | 3F 20
+    MSP.ldr     ptreg_lo                    ; Cell 0x83 <- R7     | D1 83
+    LMR.w       \reg4, [\regPTREG]          ; \reg4 = *Src (auto-increment PT += 2)
+    MSP.str     ptreg_lo                    ; R7 <- Cell 0x83     | D2 83
+    LRR         \reg1, \reg7                ; R1 <- R7 (Src += 2) | 39 E0
 
-    MSP.ld      \regPTREG, \reg0            ; Set PT to destination address
-    LRM         [\regPTREG], \reg4          ; *Dest = \reg4 (auto-increment PT += 2)
-    MSP.ld      \reg0, \regPTREG            ; Save updated Dest address
+    ; --- Load Dest into ptreg_lo via R7 bridge, write word (PT += 2), save back ---
+    LRR         \reg7, \reg0                ; R7 <- R0            | 3F 00
+    MSP.ldr     ptreg_lo                    ; Cell 0x83 <- R7     | D1 83
+    LRM.w       [\regPTREG], \reg4          ; *Dest = \reg4 (auto-increment PT += 2)
+    MSP.str     ptreg_lo                    ; R7 <- Cell 0x83     | D2 83
+    LRR         \reg0, \reg7                ; R0 <- R7 (Dest+=2)  | 38 E0
 
     DEC         \reg2                       ; Count = Count - 1 (updates ZF flag)
     JNZ         CopyLoop                    ; If Count != 0 -> continue loop
@@ -3872,12 +4348,146 @@ CopyLoop:
 MemcpyDone:
     RET                                     ; Return from subroutine
 \end{limasm}
+\vspace{1mm}
+{\noindent\scriptsize\ttfamily\setlength{\tabcolsep}{3.5pt}%
+\renewcommand{\arraystretch}{1.04}%
+\begin{tabularx}{\linewidth}{@{} l l l >{\raggedright\arraybackslash}X @{}}
+\toprule
+\rowcolor{limslate}
+\textcolor{white}{\textbf{\textsf{Instruction}}} & \textcolor{white}{\textbf{\textsf{Hex}}} & \textcolor{white}{\textbf{\textsf{Binary Byte Dump}}} & \textcolor{white}{\textbf{\textsf{Microarchitectural Action}}} \\
+\midrule
+\rowcolors{2}{limroweven}{white}
+MSP.ld  ptreg\_hi, 0x0000 & \textbf{D0 84 00 00} & 11010000 10000100 00000000 00000000 & \textsf{Cell 0x84 (PT[31:16]) $\leftarrow$ 0x0000} \\
+LRR     R7, R1            & \textbf{3F 20}       & 00111111 00100000                   & \textsf{Stage source pointer into gateway R7} \\
+MSP.ldr ptreg\_lo         & \textbf{D1 83}       & 11010001 10000011                   & \textsf{Cell 0x83 (PT[15:0]) $\leftarrow$ R7 (2B)} \\
+MSP.str ptreg\_lo         & \textbf{D2 83}       & 11010010 10000011                   & \textsf{R7 $\leftarrow$ Cell 0x83 (updated PT[15:0], 2B)} \\
+LRR     R1, R7            & \textbf{39 E0}       & 00111001 11100000                   & \textsf{Commit updated source pointer back to R1} \\
+\bottomrule
+\end{tabularx}
+}
 \end{examplebox}
 
 \vspace{3mm}
 
 % ==============================================================================
-% SECTION 12: ARCHITECTURAL ROADMAP AND RESERVED MODULES (TODO)
+% SECTION 12: SILICON IMPLEMENTATION, ELECTRICAL SPECS & VERIFICATION (SKY130A)
+% ==============================================================================
+\section{Silicon Implementation, Electrical Specifications, and Post-Layout Verification (Sky130A)}
+
+The complete \textbf{LIM2 Rev 2.1} core has been implemented in synthesizable Amaranth HDL (\texttt{LIM2Core}, exported as Verilog-2005 with 0 Verilator lint errors and 0 latches) and taken through the complete 80-stage open-source ASIC flow (\textbf{LibreLane v3.0.17} targeting the \textbf{SkyWater Sky130A 130\,nm} CMOS PDK, standard-cell library \texttt{sky130\_fd\_sc\_hd}) down to signoff GDSII, DRC, LVS, parasitic RC extraction (SPEF), multi-corner Static Timing Analysis (STA), and post-layout Gate-Level Simulation (GLS).
+
+\subsection{Electrical Operating Conditions and Clock Specifications}
+
+\begin{table}[htbp]
+\centering
+\caption{LIM2 Rev 2.1 Silicon Electrical, Thermal, and Clock Specifications (SkyWater Sky130A 130\,nm)}
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}l c c c X@{}}
+\toprule
+\textbf{Parameter} & \textbf{Min} & \textbf{Typ} & \textbf{Max} & \textbf{Conditions / Notes} \\
+\midrule
+Core Supply Voltage ($V_{DD}$) & 1.60\,V & \textbf{1.80\,V} & 1.95\,V & \texttt{sky130\_fd\_sc\_hd} 1.8\,V nominal CMOS \\
+Junction Temperature ($T_J$) & $-40^\circ$C & $+25^\circ$C & $+100^\circ$C & Full industrial PVT signoff range \\
+Core $F_{\max}$ (Register-to-Register) & 27.03\,MHz & \textbf{53.50\,MHz} & 86.84\,MHz & \texttt{max\_ss} (100°C/1.60V) / \texttt{nom\_tt} / \texttt{min\_ff} \\
+System $F_{\max}$ (with I/O Budget) & 27.03\,MHz & \textbf{49.67\,MHz} & 68.00\,MHz & Includes 20\% external pin timing budget \\
+Recommended Oscillator (Industrial) & --- & \textbf{24--25\,MHz} & 27.0\,MHz & 100\% worst-case silicon guarantee (\texttt{max\_ss}) \\
+Recommended Oscillator (Nominal) & --- & \textbf{40--48\,MHz} & 49.6\,MHz & Room temperature (+25°C), regulated 1.80\,V \\
+Total Active Power ($P_{\text{total}}$) & --- & \textbf{12.27\,mW} & --- & 1.80\,V, +25°C, 33.3\,MHz ($I_{DD} \approx 6.82$\,mA) \\
+\quad Internal / Switching Power & --- & 6.42 / 5.85\,mW & --- & 52.3\% internal, 47.7\% switching \\
+Static Leakage Power ($P_{\text{leak}}$) & --- & \textbf{0.235\,$\mu$W} & --- & 1.80\,V, +25°C ($I_{\text{leak}} \approx 0.13\,\mu$A) \\
+Worst-Case Power Grid IR-Drop & --- & 0.15\,mV & \textbf{2.15\,mV} & $<0.12\%$ of $V_{DD}$ (\texttt{VPWR}: 2.15\,mV, \texttt{VGND}: 2.07\,mV) \\
+Die Dimensions / Area & --- & \textbf{0.408\,mm$^2$} & --- & $633.28 \times 644.00\,\mu$m, 58 signal I/O pins \\
+Active Core Transistors (SPICE) & --- & \textbf{194\,795} & --- & Exact MOSFET count (excl. decoupling caps) \\
+Total Die MOSFETs (incl. \texttt{decap}) & --- & \textbf{299\,489} & --- & 149\,729 NFET + 149\,760 PFET + 402 diodes \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{archcallout}[title={External Memory Speed Decoupling via \texttt{RF} Handshake}]
+Because the 8-bit Bus Interface Unit (BIU) supports arbitrary per-byte wait states through the external Ready Flag (\texttt{RF}) input, the core may be clocked at full nominal frequency (\textbf{25\,MHz} industrial or \textbf{40--48\,MHz} nominal) even when interfacing with slower asynchronous SRAM, EEPROM, or memory-mapped peripherals.
+\end{archcallout}
+
+\subsection{Post-Layout Static Timing Analysis (All 9 PVT Corners)}
+
+Table~\ref{tab:sky130_sta} reports post-routing STA timings extracted from the signoff SPEF parasitic netlists across all nine Process--Voltage--Temperature and RC extraction corners (clock tree skew at nominal TT: $+0.417$\,ns setup, $-0.573$\,ns hold). Hold timing is closed with positive margin across all 9 corners ($\ge +0.109$\,ns even at fast \texttt{min\_ff\_n40C\_1v95}).
+
+\begin{table}[htbp]
+\centering
+\caption{Post-Layout Static Timing Analysis and Achieved $F_{\max}$ Across All 9 PVT Corners (Sky130A)}
+\label{tab:sky130_sta}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}l cc cc c X@{}}
+\toprule
+\multirow{2}{*}{\textbf{PVT Corner (RC / P / T / V)}} & \multicolumn{2}{c}{\textbf{Core R2R}} & \multicolumn{2}{c}{\textbf{Full (with I/O)}} & \textbf{Hold WS} & \multirow{2}{*}{\textbf{Operating Class}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+ & \textbf{ns} & \textbf{MHz} & \textbf{ns} & \textbf{MHz} & \textbf{(ns)} & \\
+\midrule
+\texttt{min\_ff\_n40C\_1v95} & 11.52 & 86.84 & 14.71 & 68.00 & +0.109 & Fast silicon, $-40^\circ$C, 1.95\,V (min RC) \\
+\texttt{nom\_ff\_n40C\_1v95} & 12.05 & 83.00 & 15.12 & 66.16 & +0.111 & Fast silicon, $-40^\circ$C, 1.95\,V (nom RC) \\
+\texttt{max\_ff\_n40C\_1v95} & 12.58 & 79.48 & 15.54 & 64.34 & +0.114 & Fast silicon, $-40^\circ$C, 1.95\,V (max RC) \\
+\midrule
+\texttt{min\_tt\_025C\_1v80} & 17.89 & 55.90 & 19.52 & 51.22 & +0.311 & Typical silicon, $+25^\circ$C, 1.80\,V (min RC) \\
+\textbf{\texttt{nom\_tt\_025C\_1v80}} & \textbf{18.69} & \textbf{53.50} & \textbf{20.13} & \textbf{49.67} & \textbf{+0.314} & \textbf{Nominal room-temperature target} \\
+\texttt{max\_tt\_025C\_1v80} & 19.49 & 51.30 & 20.75 & 48.19 & +0.318 & Typical silicon, $+25^\circ$C, 1.80\,V (max RC) \\
+\midrule
+\texttt{min\_ss\_100C\_1v60} & 34.06 & 29.36 & 34.06 & 29.36 & +0.847 & Slow silicon, $+100^\circ$C, 1.60\,V (min RC) \\
+\texttt{nom\_ss\_100C\_1v60} & 35.54 & 28.14 & 35.54 & 28.14 & +0.852 & Slow silicon, $+100^\circ$C, 1.60\,V (nom RC) \\
+\textbf{\texttt{max\_ss\_100C\_1v60}} & \textbf{36.99} & \textbf{27.03} & \textbf{36.99} & \textbf{27.03} & \textbf{+0.860} & \textbf{Worst-case industrial signoff limit} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Silicon Area, Exact Transistor Count, and Physical Signoff}
+
+Removing the combinational $16\times16$ multiplier in favor of the iterative 8-cycle Radix-4 \texttt{MUL} and 16-cycle Radix-2 \texttt{DIV/MOD} unit eliminated the ALU as a timing bottleneck; the critical path is now solely the 7-zone combinational PZC privilege check (\texttt{PC} $\to$ 7$\times$32-bit comparators $\to$ \texttt{IVT/SFR} write-enable). All 58 signal pins are physically ordered along the four die edges (\texttt{\#W}: \texttt{addr[0..15]}, \texttt{\#S}: \texttt{addr[16..31]}, \texttt{\#E}: \texttt{clk}, \texttt{data\_in/out/oe}, \texttt{rd\_n}, \texttt{wd\_n}, \texttt{rf}, \texttt{ia}, \texttt{rdi}, \texttt{irq}, \texttt{\#N}: \texttt{rst}, \texttt{halt\_out}).
+
+\begin{table}[htbp]
+\centering
+\caption{Physical Implementation Metrics, Exact SPICE Transistor Breakdown, and Signoff Status}
+\small
+\renewcommand{\arraystretch}{1.14}
+\begin{tabularx}{\textwidth}{@{}X r @{\hspace{14pt}} X r@{}}
+\toprule
+\textbf{Area / Routing / Signoff} & \textbf{Value} & \textbf{SPICE Transistor Breakdown} & \textbf{MOSFETs} \\
+\midrule
+Die Area ($633.28 \times 644.00\,\mu$m) & 407\,832\,$\mu$m$^2$ & Combinational Logic (10\,212 cells) & 114\,450 \\
+Active Stdcell Area (44.57\% util.) & 171\,886\,$\mu$m$^2$ & Sequential Flip-Flops (1\,794 cells) & 51\,540 \\
+Total Standard Cells (excl. fill) & 21\,604 & Clock Tree (354 buf + 38 inv) & 22\,641 \\
+Routed Wirelength / Vias & 1.17\,m / 155\,160 & Timing Buffers (2\,871 cells) & 4\,500 \\
+Global Routing Overflow (\texttt{met1..5}) & \textbf{0} (51.34\% avg) & Inverters (413 cells) & 1\,664 \\
+Detailed Route / Magic / KLayout DRC & \textbf{0 / 0 / 0} & \textbf{Active Core MOSFETs} & \textbf{194\,795} \\
+Netgen LVS / GDS XOR & \textbf{0 / 0} & Decoupling Capacitors (\texttt{decap}) & 104\,694 \\
+Hold Violations (all 9 corners) & \textbf{0} & \textbf{Total Die MOSFETs (N / P)} & \textbf{299\,489} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Post-Layout Gate-Level Simulation (GLS) Verification}
+
+To validate functional equivalence across the entire synthesis, placement, clock-tree synthesis, and routing pipeline, the final post-layout gate-level netlist (\texttt{top.nl.v}, containing all 21\,604 Sky130 standard cells) was simulated in Icarus Verilog against the official SkyWater cell models (\texttt{sky130\_fd\_sc\_hd.v}, \texttt{primitives.v}) via only the 58 external die pins. All five verification workloads executed to completion with \textbf{0 cycle drift} relative to RTL and \textbf{0 unknown (\texttt{X}) signal propagations} across 88\,933 total simulated clock cycles:
+
+\begin{table}[htbp]
+\centering
+\caption{Post-Layout Gate-Level Simulation (GLS) Results on 21\,604 Real Sky130 Standard Cells}
+\footnotesize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}l r c c X@{}}
+\toprule
+\textbf{Test Workload} & \textbf{GLS Cycles} & \textbf{RTL $\Delta$} & \textbf{X-Err} & \textbf{Verified Hardware Pin Output (MMIO \texttt{0xE0000000})} \\
+\midrule
+\texttt{01\_primes\_and\_math} & 22\,725 & 0 & 0 & All 25 primes in 2..100 via Radix-4 \texttt{MUL} \& Radix-2 \texttt{DIV/MOD}: \texttt{CNT=25 SUM=1060 PASS} \\
+\texttt{02\_fib\_and\_sort} & 14\,102 & 0 & 0 & Recursive \texttt{FIB(10)=55} + 8-word RAM sort: \texttt{0 7 12 42 300 500 1024 65535 PASS} \\
+\texttt{03\_timers\_and\_traps} & 1\,717 & 0 & 0 & \texttt{INTR 8}, \texttt{DIV\_ZERO} (Vec 1), Timers \texttt{T1}/\texttt{T4}: \texttt{OK D0 T4..T1..TRAPS+TIMERS PASS} \\
+\texttt{04\_pzc\_os\_sandbox} & 910 & 0 & 0 & Kernel \texttt{PVZ0} vs User \texttt{PRV=0} RAM/PVZ traps (Vec 3): \texttt{PF PF SANDBOX(2 FAULTS) PASS} \\
+\texttt{01\_primes (rf\_wait=2)} & 49\,479 & 0 & 0 & Slow external memory (\texttt{RF=0} +2 wait states/byte): \texttt{CNT=25 SUM=1060 PASS} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================================================
+% SECTION 13: ARCHITECTURAL ROADMAP AND RESERVED MODULES (TODO)
 % ==============================================================================
 \section{Architectural Roadmap and Reserved Modules (TODO)}
 

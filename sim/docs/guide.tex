@@ -1,8 +1,11 @@
 \documentclass[11pt,a4paper]{article}
 \usepackage[utf8]{inputenc}
+\usepackage[T2A]{fontenc}
 \usepackage[russian]{babel}
 \usepackage[margin=2cm]{geometry}
 \usepackage{listings}
+\usepackage{listingsutf8}
+\lstset{inputencoding=utf8,extendedchars=true}
 \usepackage{xcolor}
 \usepackage{hyperref}
 \usepackage{booktabs}
@@ -75,13 +78,13 @@
 def setup(self):
     for i in range(8):
         self.reg(
-            name=f"r{i}",      # 1. Системное имя (доступно как self.r0 .. self.r7)
-            bits=16,           # 2. Разрядность в битах (маска 0xFFFF)
-            default=0,         # 3. Начальное значение при включении и сбросе
-            indexed=True,      # 4. Доступ по номеру: self.get_reg(i) / self.set_reg(i, val)
-            title=f"R{i}",     # 5. Подпись на микросхеме в графическом интерфейсе
-            role="General",    # 6. Роль регистра
-            block="core"       # 7. Функциональный блок процессора
+            name=f"r{i}",      # 1. System register name (self.r0 .. self.r7)
+            bits=16,           # 2. Register width in bits (0xFFFF mask)
+            default=0,         # 3. Reset/initial value
+            indexed=True,      # 4. Indexed access: self.get_reg(i) / self.set_reg(i, val)
+            title=f"R{i}",     # 5. UI chip label
+            role="General",    # 6. Architectural role
+            block="core"       # 7. Functional core block
         )
 \end{lstlisting}
 
@@ -104,46 +107,71 @@ self.reg("pc", bits=16, default=0x0000, is_pc=True, title="PC")
     \item \textbf{Переходы:} Безусловный переход выполняется прямым присваиванием \texttt{self.pc = target\_addr}. Относительный переход --- через \texttt{self.pc += offset}.
 \end{itemize}
 
-\subsection{Регистр Флагов (\texttt{FREG})}
+\subsection{Регистр Флагов (\texttt{FREG}, 32 бита)}
 
-Регистр флагов объявляется с параметром \texttt{is\_flag=True} и списком \texttt{flag\_layout}:
+Регистр состояния и флагов \texttt{FREG} в архитектуре LIM2 является 32-битным (значение по умолчанию \texttt{0x00001800}). Он объявляется с параметром \texttt{is\_flag=True} и расширенным списком \texttt{flag\_layout}:
 
-\begin{lstlisting}[language=Python, caption={Конфигурация битов регистра флагов FREG}]
+\begin{lstlisting}[language=Python, caption={Конфигурация 32-битного регистра флагов FREG}]
 flag_layout = [
-    # (Имя флага, Полное описание, Номер бита в регистре)
-    ("ZF", "Zero", 0),          # Бит 0: Флаг нуля
-    ("CF", "Carry", 1),         # Бит 1: Флаг переноса
-    ("OF", "Overflow", 2),      # Бит 2: Флаг переполнения
-    ("EM", "ErrMath", 3),       # Бит 3: Математическая ошибка
-    ("PIE", "ProgInt", 8),      # Бит 8: Разрешение прерываний
-    ("MIE", "MasterInt", 9),    # Бит 9: Глобальные прерывания
-    ("M24", "24-bit Mode", 11), # Бит 11: Режим 24-битной адресации
+    # Lower 16 bits (MSP Cell 128 / freg.l):
+    ("ZF", "Zero", 0),          # Bit 0: Zero flag
+    ("CF", "Carry", 1),         # Bit 1: Carry flag
+    ("OF", "Overflow", 2),      # Bit 2: Signed overflow flag
+    ("EM", "ErrMath", 3),       # Bit 3: Math error / divide-by-zero
+    ("CMP0", "CmpBit0", 4),     # Bits 4-5: Hardware comparator results
+    ("CMP1", "CmpBit1", 5),
+    ("CLK0", "ClkBit0", 6),     # Bits 6-7: Clock profile selector
+    ("CLK1", "ClkBit1", 7),
+    ("SSRC", "ShiftSrc", 8),    # Bit 8: Barrel shifter source bit
+    ("MIE", "MasterInt", 9),    # Bit 9: Master interrupt enable
+    ("DWR", "NoWait", 10),      # Bit 10: Direct bus mode (bypass RF wait)
+    ("PRV", "Superv", 11),      # Bit 11: Supervisor privilege mode
+    ("AIP", "AutoInc", 12),     # Bit 12: PTREG auto-increment enable
+    ("DBIT", "DispBit", 13),    # Bit 13: Shifter displaced bit
+    ("SMOD", "ShiftMod", 14),   # Bit 14: Shift mode (0: linear, 1: circular)
+    ("INTR", "InIntr", 15),     # Bit 15: Nested interrupt lock
+
+    # Upper 16 bits (MSP Cell 133 / freg.h):
+    ("WWR", "WaitOnWrite", 16), # Bit 16: Wait on Write outside RAM (RF handshake)
+    ("PCE", "PageCacheEn", 17), # Bit 17: Paged memory cache enable
+    ("T1_IE", "T1IntEn", 18),   # Bits 18-21: Timer 1..4 interrupt enable masks
+    ("T2_IE", "T2IntEn", 19),
+    ("T3_IE", "T3IntEn", 20),
+    ("T4_IE", "T4IntEn", 21),
+    ("KBD_IE", "KbdIntEn", 22), # Bit 22: Keyboard interrupt enable mask
+    ("DBG", "DebugTrap", 23),   # Bit 23: Single-step debug trap
 ]
-self.reg("freg", bits=16, default=0, is_flag=True, flag_layout=flag_layout, title="FREG")
+self.reg("freg", bits=32, default=0x00001800, is_flag=True, flag_layout=flag_layout, title="FREG")
 \end{lstlisting}
+
+При квантованном доступе через инструкцию \texttt{MSP} регистр разделяется на две 16-битные ячейки:
+\begin{itemize}
+    \item \textbf{Ячейка 128 (\texttt{freg.l} / \texttt{freg\_lo}):} Младшие 16 бит статуса АЛУ и базового управления;
+    \item \textbf{Ячейка 133 (\texttt{freg.h} / \texttt{freg\_hi}):} Старшие 16 бит синхронизации шины (\texttt{WWR}), страничного кэша (\texttt{PCE}) и масок периферии.
+\end{itemize}
 
 Управление флагами:
 \begin{itemize}
-    \item \texttt{self.set\_flag("ZF", 1)} --- установить бит флага в 1;
-    \item \texttt{self.set\_flag("ZF", 0)} --- сбросить флаг в 0;
-    \item \texttt{self.get\_flag("ZF")} --- получить значение флага (0 или 1).
+    \item \texttt{self.set\_flag("WWR", 1)} --- включить аппаратное ожидание ножки готовности при записи;
+    \item \texttt{self.set\_flag("WWR", 0)} --- отключить ожидание;
+    \item \texttt{self.get\_flag("WWR")} --- получить текущее значение бита (0 или 1).
 \end{itemize}
 
 \subsection{Выборка и Декодирование Инструкций (\texttt{on\_step})}
 
 \begin{lstlisting}[language=Python, caption={Ручная выборка байтов, инкремент pc += 1 и парсинг в on\_step}]
 def on_step(self):
-    # 1. Пошаговая выборка двух байтов из шины с ручным инкрементом PC:
+    # 1. Fetch 2 instruction bytes with manual PC increment:
     b0 = self.bus.read8(self.pc)
     self.pc += 1
 
     b1 = self.bus.read8(self.pc)
     self.pc += 1
 
-    # 2. Склейка в 16-битную инструкцию на шине данных databus:
+    # 2. Combine into 16-bit instruction word on databus:
     self.databus = (b0 << 8) | b1
 
-    # 3. Декодирование полей через конструктор парсинга битов:
+    # 3. Decode instruction fields using bit parser:
     opcode, cfg, rd, rs1, rs2 = self.parse("[15-11] [10-8] [7-5] [4-2] [1-0]")
 \end{lstlisting}
 
@@ -169,16 +197,16 @@ from devices import (
 )
 
 def setup_platform(bus: MemoryBus):
-    # 1. Системное ОЗУ: 16 КБ (0x0000 .. 0x3FFF)
+    # 1. System RAM: 16 KB (0x0000 .. 0x3FFF)
     bus.attach(RAMDevice(start=0x0000, end=0x3FFF, name="RAM"))
 
-    # 2. Текстовый видеомонитор 20x4 (0x8000 .. 0x804F)
+    # 2. Text video monitor 20x4 (0x8000 .. 0x804F)
     bus.attach(TextScreenDevice(start=0x8000, width=20, height=4, name="MONITOR"))
 
-    # 3. Последовательный порт UART (0xF000 .. 0xF003)
+    # 3. Serial UART port (0xF000 .. 0xF003)
     bus.attach(UARTDevice(start=0xF000, name="UART0"))
 
-    # 4. Аппаратный таймер с ножкой IRQ (0xF010 .. 0xF013)
+    # 4. Hardware timer with IRQ line (0xF010 .. 0xF013)
     bus.attach(TimerDevice(start=0xF010, name="TIMER0", irq_pin="IRQ"))
 \end{lstlisting}
 
@@ -188,7 +216,7 @@ def setup_platform(bus: MemoryBus):
 
 \subsection{Настройка задержки}
 \begin{lstlisting}[language=Python]
-# ОЗУ с задержкой в 2 такта шины и ножкой готовности RF:
+# RAM with 2-cycle bus latency and RF ready pin:
 ram = RAMDevice(start=0x0000, end=0x3FFF, latency=2, ready_pin="RF")
 bus.attach(ram)
 \end{lstlisting}
@@ -204,10 +232,10 @@ bus.attach(ram)
 
 \subsection{Использование в коде процессора}
 \begin{lstlisting}[language=Python]
-# Чтение с автоматической отработкой тактов ожидания:
+# Synchronous read with automatic wait-states:
 data, wait_cycles = self.bus.read_handshake(0x1000)
 
-# Либо пошаговое ожидание ножки RF в цикле инструкций:
+# Or manual RF pin wait in CPU step loop:
 waited = self.wait_for_pin("RF")
 \end{lstlisting}
 
@@ -232,7 +260,7 @@ from addons.pixel_monitor import PixelMonitorDevice
 def setup_platform(bus: MemoryBus):
     bus.attach(RAMDevice(0x0000, 0x3FFF, "RAM"))
 
-    # Графический дисплей 64x64 в отдельном окне GUI (масштаб 6x):
+    # 64x64 graphical pixel display in GUI window (scale 6x):
     bus.attach(PixelMonitorDevice(
         start=0x4000,
         width=64,
@@ -252,14 +280,25 @@ $$\text{Addr} = \text{start} + (y \times \text{width}) + x$$
 \subsection{Предустановка данных в устройствах (\texttt{default\_data})}
 При создании любого устройства в \texttt{sim.py} можно сразу задать его начальное содержимое:
 \begin{lstlisting}[language=Python]
-# Текстовый экран с приветственной надписью:
+# Text monitor with boot greeting:
 bus.attach(TextScreenDevice(0x8000, 20, 4, default_data="LIM2 READY..."))
 
-# ПЗУ с шестнадцатеричным дампом байтов:
+# ROM device with hex byte dump:
 bus.attach(ROMDevice(0xF800, 0xFFFF, default_data="08 66 F8 00 12 34"))
 
-# ОЗУ с бинарным файлом ядра:
+# RAM device with kernel binary:
 bus.attach(RAMDevice(0x0000, 0x3FFF, default_data="kernel.bin"))
+
+# Paged memory with hardware Page Cache:
+bus.attach(CachedRAMDevice(
+    start=0xA0000000,
+    size=1024 * 1024,             # 1 MB RAM
+    page_size=4096,               # 4 KB page size
+    latency=3,                    # Page load delay on miss (miss latency)
+    hit_latency=0,                # Instant 0-cycle hit latency
+    write_policy="write-through", # Write policy ("write-through" or "write-back")
+    ready_pin="RF"                # Memory readiness flag pin
+))
 \end{lstlisting}
 
 \subsection{Поддержка форматов .bin и .hex}
@@ -274,10 +313,10 @@ bus.attach(RAMDevice(0x0000, 0x3FFF, default_data="kernel.bin"))
 
 Флаг \texttt{-L} (или \texttt{--long-term [FILE]}) обеспечивает непрерывную долговременную работу:
 \begin{lstlisting}[language=bash]
-# Запуск с автосохранением в дефолтный дамп lim2_state.dump:
+# Run with auto-save to lim2_state.dump:
 python3 sim.py kernel.bin -i -L
 
-# Запуск с именованным файлом сессии:
+# Run with custom session file:
 python3 sim.py kernel.bin -i -L my_session.dump
 \end{lstlisting}
 
@@ -291,12 +330,12 @@ python3 sim.py kernel.bin -i -L my_session.dump
 \subsection{Интерактивное перемещение блоков}
 Симулятор разделен на 5 независимых инфо-блоков: \texttt{cpu}, \texttt{code}, \texttt{screen}, \texttt{mem}, \texttt{map}. Любой блок можно динамически переместить в любую колонку:
 \begin{lstlisting}[language=bash]
-move screen 2      # перенести монитор во вторую колонку
-move screen 3      # перенести монитор в третью колонку
-move code 1        # перенести дизассемблер в первую колонку
-move screen next   # циклический сдвиг в следующую колонку (+)
-move screen prev   # сдвиг в предыдущую колонку (-)
-cols               # показать текущую раскладку колонок
+move screen 2      # Move screen to column 2
+move screen 3      # Move screen to column 3
+move code 1        # Move disassembler to column 1
+move screen next   # Shift to next column (+)
+move screen prev   # Shift to previous column (-)
+cols               # Print current column layout
 \end{lstlisting}
 
 \subsection{Автоматический перенос при нехватке высоты экрана (Height Auto-Wrap)}
@@ -351,12 +390,12 @@ cols               # показать текущую раскладку коло
 \subsection{Регистровые операции АЛУ и унарные инструкции}
 Инструкции \texttt{ADD}, \texttt{SUB}, \texttt{MUL}, \texttt{DIV}, \texttt{MOD} и однобайтовые \texttt{INC}, \texttt{DEC}, \texttt{NOT} работают только с регистрами:
 \begin{lstlisting}[language=bash]
-ADD $0, $1, $2      # $0 = $1 + $2 (также: ADD R0, R1, R1)
+ADD $0, $1, $2      # $0 = $1 + $2 (also: ADD R0, R1, R2)
 SUB $3, $0, $2      # $3 = $0 - $2
 MUL $4, $1, $2      # $4 = $1 * $2
 DIV $5, $4, $1      # $5 = $4 / $1
-INC $0              # $0 = $0 + 1 (1 байт, также INC R0)
-DEC $1              # $1 = $1 - 1 (1 байт, также DEC R1)
+INC $0              # $0 = $0 + 1 (1 byte, also INC R0)
+DEC $1              # $1 = $1 - 1 (1 byte, also DEC R1)
 \end{lstlisting}
 
 \subsection{Загрузка и выгрузка (\texttt{LMR} и \texttt{LRM}): числа, ссылки \texttt{[...]} и поинтеры}
@@ -370,21 +409,21 @@ DEC $1              # $1 = $1 - 1 (1 байт, также DEC R1)
 \subsection{Инструкция \texttt{MSP} и многократное разыменование через \texttt{PTREG}}
 Инструкция \texttt{MSP} использует точечные модификаторы для работы с \texttt{\$freg}, \texttt{\$ptreg} и \texttt{\$sreg}:
 \begin{lstlisting}[language=bash]
-MSP.and $freg, 0x0001       # Наложение маски AND на регистр флагов
-MSP.ld  $freg, 0x0000       # Загрузка глухой настройки в FREG
-MSP.ld  $ptreg, 0xA000      # Непосредственная загрузка адреса в PTREG
-MSP.ld  $ptreg, [0xA000]    # Загрузка указателя из памяти MEM[0xA000]
-MSP.ld  $ptreg, [$0:$1]     # Сборка 32-битного поинтера из пары регистров
-MSP.ld  $sreg, 0x3F00       # Инициализация указателя стека SREG
-MSP.add $ptreg, 0x0010      # Смещение указателя PTREG += 16
+MSP.and $freg, 0x0001       # AND mask on FREG
+MSP.ld  $freg, 0x0000       # Load value into FREG
+MSP.ld  $ptreg, 0xA000      # Immediate load address into PTREG
+MSP.ld  $ptreg, [0xA000]    # Load pointer from memory MEM[0xA000]
+MSP.ld  $ptreg, [$0:$1]     # Build 32-bit pointer from reg pair
+MSP.ld  $sreg, 0x3F00       # Init SREG stack pointer
+MSP.add $ptreg, 0x0010      # PTREG offset += 16
 \end{lstlisting}
 
 Нативное многократное разыменование указателей выполняется через \texttt{PTREG} за счет повторения инструкции \texttt{MSP.ld \$ptreg, [\$ptreg]} (\texttt{PTREG = MEM16[PTREG]}):
 \begin{lstlisting}[language=bash]
 MSP.ld $ptreg, 0xA000
-MSP.ld $ptreg, [$ptreg]     # 1-е разыменование
-MSP.ld $ptreg, [$ptreg]     # 2-е разыменование
-MSP.ld $ptreg, [$ptreg]     # 3-е разыменование
+MSP.ld $ptreg, [$ptreg]     # 1-st dereference
+MSP.ld $ptreg, [$ptreg]     # 2-nd dereference
+MSP.ld $ptreg, [$ptreg]     # 3-rd dereference
 LMR.w  $0, [$ptreg]
 \end{lstlisting}
 

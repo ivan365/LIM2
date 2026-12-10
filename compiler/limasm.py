@@ -7,50 +7,39 @@
 Компилирует исходный код (.asm / .lasm) одновременно в бинарный (.bin)
 и шестнадцатеричный (.hex) файлы, а также интегрируется напрямую с симулятором LIM2.
 
-Основные правила синтаксиса ассемблера LIM M2:
+Основные правила синтаксиса ассемблера LIM M2 (Rev 2.1):
   1. Регистры:
      - Регистры общего назначения (16 бит): $0 .. $7 (также поддерживаются R0..R7, $r0..$r7)
-     - Специальные регистры: $ptreg (24 бита), $freg (16 бит), $sreg / $sp (24 бита),
-       а также векторы прерываний $vec0 .. $vec7
+     - Специальные регистры: $ptreg (32 бита), $freg (32 бита: freg.l + freg.h),
+       $sreg / $sp (32 бита), таймеры T1..T4 + TSR, границы RAM ($ram_base/$ram_limit),
+       7 зон привилегий ($pv0..$pv13) и 16 векторов прерываний ($ir0..$ir15 / $vec0..$vec15)
   2. Суффиксы размера операндов (.b / .w):
-     - .b — byte (8 бит, 1 байт, аппаратный SZ=0)
-     - .w — word (16 бит, 2 байта, аппаратный SZ=1, по умолчанию)
-     (Инструкции памяти LMR и LRM поддерживают строго .b и .w; для 24/32 бит используются директивы данных и MSP.ld)
+     - .b — byte (8 бит, 1 байт, аппаратный DS=0)
+     - .w — word (16 бит, 2 байта, аппаратный DS=1, по умолчанию)
+     (Инструкции памяти LMR и LRM поддерживают строго .b и .w; для 32-битных системных регистров используется MSP)
      Примеры: LMR.b $0, 0x42 | LMR.w $0, [0x1000] | LRM.b $0, [$ptreg]
   3. Арифметика и унарные операции (работа только с регистрами):
-     - ADD, SUB, MUL, DIV, MOD:  ADD $0, $1, $2   (или ADD R0, R1, R1)
-     - INC, DEC, NOT:            INC $0           (1-байтовые инструкции!)
-     - Логика и сравнение:       AND $0, $1 | OR $0, $1 | XOR $0, $1 | CMP $0, $1 | LRR $0, $1
-     - Сдвиги:                   BSL $0, 4  | BSR $0, 4
-     - Стек и прерывания:        PUSH $0    | POP $0    | INTR 3 (1 байт)
+     - ADD, SUB, MUL, DIV, MOD:  ADD $0, $1, $2   (2 байта)
+     - INC, DEC, BSL, BSR:       INC $0           (1 байт)
+     - NOT, LRR, CMP:            NOT $0 | CMP $0, $1 | LRR $0, $1 (2 байта)
+     - Логика:                   AND/OR/NAND/NOR/XOR/XNOR $rd, $rs0, $rs1 (2 байта)
+     - Стек и прерывания:        PUSH $0 (1B) | POP $0 (1B) | INTR 3 (2B)
   4. Загрузка и выгрузка памяти (LMR и LRM):
-     - Просто число (без скобок) -> непосредственное значение (SRC=0 / DST=0):
-         LMR.w $0, 0x1234
-     - Число/метка в квадратных скобках [addr] -> ссылка на данные в памяти (SRC=1 / DST=1):
-         LMR.w $0, [0x1000]
-         LRM.w $0, [0x1000]
-     - Косвенная ссылка через 24-битный указатель PTREG [$ptreg] (SRC=2 / DST=2):
-         LMR.w $0, [$ptreg]
-         LRM.w $0, [$ptreg]
-     - Составной 32-битный поинтер на основе пары регистров [$0:$1] (SRC=3 / DST=3):
-         LMR $0, [$0:$1]
-         LRM $0, [$0:$1]
-  5. Манипуляция специальными регистрами (MSP):
-     - Модификация флагового регистра маской:
-         MSP.and $freg, 0x0001
-         MSP.or  $freg, 0x0200
-         MSP.xor $freg, $2
-     - Прямая загрузка глухой настройки или поинтера (MSP.ld):
-         MSP.ld $freg, 0x0000
-         MSP.ld $ptreg, 0x0001A000
-         MSP.ld $ptreg, [$0:$1]    (загрузка составного 32-битного поинтера в PTREG из пары [$0:$1])
-         MSP.ld $sreg, [$0:$1]     (загрузка составного указателя стека SREG из пары [$0:$1])
-         MSP.ld $ir0, [$0:$1]      (загрузка 32-битного вектора прерывания из пары [$0:$1])
-         MSP.ld $pv0, [$0:$1]      (загрузка границы зоны привилегий из пары [$0:$1])
-         MSP.ld $ptreg, [0xA000]   (загрузка поинтера по непосредственной ссылке из памяти)
-         MSP.ld $ptreg, [$ptreg]   (нативное разыменование указателя: PTREG <- MEM[PTREG])
-         MSP.ld $sreg, 0x3F00      (работа со стек-поинтером в том же формате, что и PTREG)
-         MSP.add $ptreg, 0x0010    (смещение указателя PTREG или SREG)
+     - Непосредственное значение (mode=0, 3B для .b / 4B для .w):
+         LMR.w $0, 0x1234 | LRM.w 0x1234, [$ptreg]
+     - Прямой 32-битный адрес [addr] (mode=1, 6 байт):
+         LMR.w $0, [0x1000] | LRM.w $0, [0x1000]
+     - Косвенная ссылка через 32-битный PTREG [$ptreg] (mode=2, 2 байта):
+         LMR.w $0, [$ptreg] | LRM.w $0, [$ptreg]
+     - Составной 32-битный указатель [$hi:$lo] (только LMR mode=3, 2 байта; для LRM mode=3 -> ILLEGAL_OP):
+         LMR.w $0, [$0:$1]
+  5. Манипуляция специальными регистрами (MSP, Opcode 26):
+     - Нативный пословный доступ (16-бит ячейки REG_ID 0..255):
+         MSP.ld   $freg.l, 0x1800  (4B) | MSP.ldr $freg.l (2B, из R7) | MSP.str $freg.l (2B, в R7)
+         MSP.and  $freg.l, 0xFFFE  (4B) | MSP.or  $freg.l, 0x0200 (4B)
+         MSP.xor  $freg.l, 0x0001  (4B) | MSP.onb / MSP.offb $freg.l, 0x0200 (4B)
+     - Высокоуровневый 32-битный доступ (разворачивается в 2 инструкции по 4 байта):
+         MSP.ld $ptreg, 0x0001A000 | MSP.ld $sp, 0x0007FFFC | MSP.ld $ir0, handler
 """
 
 import argparse
@@ -85,108 +74,117 @@ GPR_MAP: Dict[str, int] = {
 # ------------------------------------------------------------------------------
 
 MSP_CELL_MAP: Dict[str, int] = {
-    # 128: Регистр состояния и флагов FREG
-    "$FREG": 128, "FREG": 128, "$FLAGS": 128, "FLAGS": 128, "$SR": 128, "SR": 128, "$STATUS": 128, "STATUS": 128,
+    # 128, 133: 32-битный регистр состояния и флагов FREG (пословный доступ по 16 бит)
+    "$FREG_LO": 128, "FREG_LO": 128, "$FREG.L": 128, "FREG.L": 128, "$FREG.LO": 128, "FREG.LO": 128, "$FREGL": 128, "FREGL": 128, "$FREG_L": 128, "FREG_L": 128,
+    "$FLAGS_LO": 128, "FLAGS_LO": 128, "$FLAGS.L": 128, "FLAGS.L": 128, "$FLAGS.LO": 128, "FLAGS.LO": 128, "$FLAGSL": 128, "FLAGSL": 128,
+    "$STATUS_LO": 128, "STATUS_LO": 128, "$STATUS.L": 128, "STATUS.L": 128, "$SR_LO": 128, "SR_LO": 128, "$SR.L": 128, "SR.L": 128,
 
-    # 129, 130: 32-битный указатель стека SP / SREG (пара по 16 бит)
-    "$SP_LO": 129, "SP_LO": 129, "$SPL": 129, "SPL": 129, "$SP.L": 129, "SP.L": 129,
-    "$SREG_LO": 129, "SREG_LO": 129, "$SREG.L": 129, "SREG.L": 129, "$SREGL": 129, "SREGL": 129,
+    "$FREG_HI": 133, "FREG_HI": 133, "$FREG.H": 133, "FREG.H": 133, "$FREG.HI": 133, "FREG.HI": 133, "$FREGH": 133, "FREGH": 133, "$FREG_H": 133, "FREG_H": 133,
+    "$FLAGS_HI": 133, "FLAGS_HI": 133, "$FLAGS.H": 133, "FLAGS.H": 133, "$FLAGS.HI": 133, "FLAGS.HI": 133, "$FLAGSH": 133, "FLAGSH": 133,
+    "$STATUS_HI": 133, "STATUS_HI": 133, "$STATUS.H": 133, "STATUS.H": 133, "$SR_HI": 133, "SR_HI": 133, "$SR.H": 133, "SR.H": 133,
 
-    "$SP_HI": 130, "SP_HI": 130, "$SPH": 130, "SPH": 130, "$SP.H": 130, "SP.H": 130,
-    "$SREG_HI": 130, "SREG_HI": 130, "$SREG.H": 130, "SREG.H": 130, "$SREGH": 130, "SREGH": 130,
+    # 129, 130: 32-битный указатель стека SP / SREG (пословный доступ по 16 бит)
+    "$SP_LO": 129, "SP_LO": 129, "$SPL": 129, "SPL": 129, "$SP.L": 129, "SP.L": 129, "$SP.LO": 129, "SP.LO": 129, "$SP_L": 129, "SP_L": 129,
+    "$SREG_LO": 129, "SREG_LO": 129, "$SREG.L": 129, "SREG.L": 129, "$SREGL": 129, "SREGL": 129, "$SREG.LO": 129, "SREG.LO": 129, "$SREG_L": 129, "SREG_L": 129,
 
-    # 131, 132: 32-битный базовый указатель памяти PTREG (пара по 16 бит)
-    "$PTREG_LO": 131, "PTREG_LO": 131, "$PTL": 131, "PTL": 131, "$PT.L": 131, "PT.L": 131,
-    "$PT_LO": 131, "PT_LO": 131, "$PTREGL": 131, "PTREGL": 131,
+    "$SP_HI": 130, "SP_HI": 130, "$SPH": 130, "SPH": 130, "$SP.H": 130, "SP.H": 130, "$SP.HI": 130, "SP.HI": 130, "$SP_H": 130, "SP_H": 130,
+    "$SREG_HI": 130, "SREG_HI": 130, "$SREG.H": 130, "SREG.H": 130, "$SREGH": 130, "SREGH": 130, "$SREG.HI": 130, "SREG.HI": 130, "$SREG_H": 130, "SREG_H": 130,
 
-    "$PTREG_HI": 132, "PTREG_HI": 132, "$PTH": 132, "PTH": 132, "$PT.H": 132, "PT.H": 132,
-    "$PT_HI": 132, "PT_HI": 132, "$PTREGH": 132, "PTREGH": 132,
+    # 131, 132: 32-битный базовый указатель памяти PTREG (пословный доступ по 16 бит)
+    "$PTREG_LO": 131, "PTREG_LO": 131, "$PTL": 131, "PTL": 131, "$PT.L": 131, "PT.L": 131, "$PTREG.L": 131, "PTREG.L": 131, "$PTREG.LO": 131, "PTREG.LO": 131,
+    "$PT_LO": 131, "PT_LO": 131, "$PTREGL": 131, "PTREGL": 131, "$PTREG_L": 131, "PTREG_L": 131, "$PT_L": 131, "PT_L": 131,
+
+    "$PTREG_HI": 132, "PTREG_HI": 132, "$PTH": 132, "PTH": 132, "$PT.H": 132, "PT.H": 132, "$PTREG.H": 132, "PTREG.H": 132, "$PTREG.HI": 132, "PTREG.HI": 132,
+    "$PT_HI": 132, "PT_HI": 132, "$PTREGH": 132, "PTREGH": 132, "$PTREG_H": 132, "PTREG_H": 132, "$PT_H": 132, "PT_H": 132,
 }
 
-# 16 пар векторов прерываний INT_VEC (ячейки 0..31):
+# 16 пар векторов прерываний INT_VEC / GIV (ячейки 0..31):
 for _i in range(16):
     _lo = 2 * _i
     _hi = 2 * _i + 1
-    for _pfx in (f"$IR{_i}", f"IR{_i}", f"$IV{_i}", f"IV{_i}", f"$INT{_i}", f"INT{_i}", f"$INT_VEC{_i}", f"INT_VEC{_i}", f"$VEC{_i}", f"VEC{_i}"):
+    for _pfx in (f"$IR{_i}", f"IR{_i}", f"$IV{_i}", f"IV{_i}", f"$INT{_i}", f"INT{_i}", f"$INT_VEC{_i}", f"INT_VEC{_i}", f"$VEC{_i}", f"VEC{_i}", f"$GIV_{_i}", f"GIV_{_i}", f"$GIV{_i}", f"GIV{_i}"):
         MSP_CELL_MAP[f"{_pfx}_LO"] = _lo
         MSP_CELL_MAP[f"{_pfx}.L"] = _lo
+        MSP_CELL_MAP[f"{_pfx}.LO"] = _lo
         MSP_CELL_MAP[f"{_pfx}_L"] = _lo
         MSP_CELL_MAP[f"{_pfx}L"] = _lo
 
         MSP_CELL_MAP[f"{_pfx}_HI"] = _hi
         MSP_CELL_MAP[f"{_pfx}.H"] = _hi
+        MSP_CELL_MAP[f"{_pfx}.HI"] = _hi
         MSP_CELL_MAP[f"{_pfx}_H"] = _hi
         MSP_CELL_MAP[f"{_pfx}H"] = _hi
 
 # 14 пар зон привилегий PVZ_VEC (Зоны 0..6: 28 ячеек 32..59):
-# Каждая зона z (0..6) имеет 2 вектора по 32 бита: START (пара ячеек) и END (пара ячеек)
+# Каждая зона z (0..6) имеет 2 вектора по 32 бита: START/ENTRY (пара ячеек) и END (пара ячеек)
 for _z in range(7):
     _s_lo = 32 + 4 * _z
     _s_hi = 33 + 4 * _z
     _e_lo = 34 + 4 * _z
     _e_hi = 35 + 4 * _z
     
-    # Семантические мнемоники зон: $pz0_start_lo / $pz0_end_lo / $pz0sl / $pz0el
-    for _zpfx in (f"$PZ{_z}", f"PZ{_z}", f"$PVZ{_z}", f"PVZ{_z}", f"$ZONE{_z}", f"ZONE{_z}"):
-        MSP_CELL_MAP[f"{_zpfx}_START_LO"] = _s_lo
-        MSP_CELL_MAP[f"{_zpfx}_S_LO"] = _s_lo
-        MSP_CELL_MAP[f"{_zpfx}.S.L"] = _s_lo
-        MSP_CELL_MAP[f"{_zpfx}SL"] = _s_lo
+    # Семантические мнемоники зон: $pz0_start_lo / $pz0_end_lo / PVZ_ENTRY_0.l / PVZ_END_0.h
+    for _zpfx in (f"$PZ{_z}", f"PZ{_z}", f"$PVZ{_z}", f"PVZ{_z}", f"$ZONE{_z}", f"ZONE{_z}", f"$PVZ_{_z}", f"PVZ_{_z}"):
+        for _name in (f"{_zpfx}_START_LO", f"{_zpfx}_ENTRY_LO", f"{_zpfx}_S_LO", f"{_zpfx}.S.L", f"{_zpfx}.START.L", f"{_zpfx}.ENTRY.L", f"{_zpfx}_ENTRY.L", f"{_zpfx}_START.L", f"{_zpfx}SL"):
+            MSP_CELL_MAP[_name] = _s_lo
+        for _name in (f"{_zpfx}_START_HI", f"{_zpfx}_ENTRY_HI", f"{_zpfx}_S_HI", f"{_zpfx}.S.H", f"{_zpfx}.START.H", f"{_zpfx}.ENTRY.H", f"{_zpfx}_ENTRY.H", f"{_zpfx}_START.H", f"{_zpfx}SH"):
+            MSP_CELL_MAP[_name] = _s_hi
+        for _name in (f"{_zpfx}_END_LO", f"{_zpfx}_E_LO", f"{_zpfx}.E.L", f"{_zpfx}.END.L", f"{_zpfx}_END.L", f"{_zpfx}EL"):
+            MSP_CELL_MAP[_name] = _e_lo
+        for _name in (f"{_zpfx}_END_HI", f"{_zpfx}_E_HI", f"{_zpfx}.E.H", f"{_zpfx}.END.H", f"{_zpfx}_END.H", f"{_zpfx}EH"):
+            MSP_CELL_MAP[_name] = _e_hi
 
-        MSP_CELL_MAP[f"{_zpfx}_START_HI"] = _s_hi
-        MSP_CELL_MAP[f"{_zpfx}_S_HI"] = _s_hi
-        MSP_CELL_MAP[f"{_zpfx}.S.H"] = _s_hi
-        MSP_CELL_MAP[f"{_zpfx}SH"] = _s_hi
+    # Форматы по запросу: PVZ_ENTRY_0.l, PVZ_ENTRY_0.h, PVZ_END_0.l, PVZ_END_0.h
+    for _pfx_entry in (f"PVZ_ENTRY_{_z}", f"$PVZ_ENTRY_{_z}", f"PVZ_START_{_z}", f"$PVZ_START_{_z}"):
+        for _suf in (".L", ".LO", "_LO", "_L", ".l", ".lo", "_lo", "_l"):
+            MSP_CELL_MAP[f"{_pfx_entry}{_suf}".upper()] = _s_lo
+        for _suf in (".H", ".HI", "_HI", "_H", ".h", ".hi", "_hi", "_h"):
+            MSP_CELL_MAP[f"{_pfx_entry}{_suf}".upper()] = _s_hi
 
-        MSP_CELL_MAP[f"{_zpfx}_END_LO"] = _e_lo
-        MSP_CELL_MAP[f"{_zpfx}_E_LO"] = _e_lo
-        MSP_CELL_MAP[f"{_zpfx}.E.L"] = _e_lo
-        MSP_CELL_MAP[f"{_zpfx}EL"] = _e_lo
+    for _pfx_end in (f"PVZ_END_{_z}", f"$PVZ_END_{_z}", f"PVZ_LIMIT_{_z}", f"$PVZ_LIMIT_{_z}"):
+        for _suf in (".L", ".LO", "_LO", "_L", ".l", ".lo", "_lo", "_l"):
+            MSP_CELL_MAP[f"{_pfx_end}{_suf}".upper()] = _e_lo
+        for _suf in (".H", ".HI", "_HI", "_H", ".h", ".hi", "_hi", "_h"):
+            MSP_CELL_MAP[f"{_pfx_end}{_suf}".upper()] = _e_hi
 
-        MSP_CELL_MAP[f"{_zpfx}_END_HI"] = _e_hi
-        MSP_CELL_MAP[f"{_zpfx}_E_HI"] = _e_hi
-        MSP_CELL_MAP[f"{_zpfx}.E.H"] = _e_hi
-        MSP_CELL_MAP[f"{_zpfx}EH"] = _e_hi
-
-# Векторные мнемоники $pv0..$pv13 (14 векторов по 32 бита = 28 ячеек 32..59):
+# Пословные (16-битные) алиасы для 14 пар зон привилегий PV0..PV13 / PVZ_VEC0..13 / VEC16..29 (ячейки 32..59):
 for _p in range(14):
     _lo = 32 + 2 * _p
     _hi = 32 + 2 * _p + 1
     for _pfx in (f"$PV{_p}", f"PV{_p}", f"$PVZ_VEC{_p}", f"PVZ_VEC{_p}", f"$VEC{16+_p}", f"VEC{16+_p}"):
-        MSP_CELL_MAP[f"{_pfx}_LO"] = _lo
-        MSP_CELL_MAP[f"{_pfx}.L"] = _lo
-        MSP_CELL_MAP[f"{_pfx}_L"] = _lo
-        MSP_CELL_MAP[f"{_pfx}L"] = _lo
+        for _suf in ("_LO", ".L", ".LO", "_L", "L"):
+            MSP_CELL_MAP[f"{_pfx}{_suf}"] = _lo
+        for _suf in ("_HI", ".H", ".HI", "_H", "H"):
+            MSP_CELL_MAP[f"{_pfx}{_suf}"] = _hi
 
-        MSP_CELL_MAP[f"{_pfx}_HI"] = _hi
-        MSP_CELL_MAP[f"{_pfx}.H"] = _hi
-        MSP_CELL_MAP[f"{_pfx}_H"] = _hi
-        MSP_CELL_MAP[f"{_pfx}H"] = _hi
-
-# Границы RAM (MEM_VEC: ячейки 60..63):
-for _bl_name in ("$RAM_BASE_LO", "RAM_BASE_LO", "$RAM_START_LO", "RAM_START_LO", "$RAM_BL", "RAM_BL", "$RAM_SL", "RAM_SL", "$RAM_B_LO", "$RAM_BASE.L", "$PV14_LO", "$PV14L", "$VEC30_LO"):
-    MSP_CELL_MAP[_bl_name] = 60
-for _bh_name in ("$RAM_BASE_HI", "RAM_BASE_HI", "$RAM_START_HI", "RAM_START_HI", "$RAM_BH", "RAM_BH", "$RAM_SH", "RAM_SH", "$RAM_B_HI", "$RAM_BASE.H", "$PV14_HI", "$PV14H", "$VEC30_HI"):
-    MSP_CELL_MAP[_bh_name] = 61
-for _ll_name in ("$RAM_LIMIT_LO", "RAM_LIMIT_LO", "$RAM_END_LO", "RAM_END_LO", "$RAM_LL", "RAM_LL", "$RAM_EL", "RAM_EL", "$RAM_L_LO", "$RAM_LIMIT.L", "$PV15_LO", "$PV15L", "$VEC31_LO"):
-    MSP_CELL_MAP[_ll_name] = 62
-for _lh_name in ("$RAM_LIMIT_HI", "RAM_LIMIT_HI", "$RAM_END_HI", "RAM_END_HI", "$RAM_LH", "RAM_LH", "$RAM_EH", "RAM_EH", "$RAM_L_HI", "$RAM_LIMIT.H", "$PV15_HI", "$PV15H", "$VEC31_HI"):
-    MSP_CELL_MAP[_lh_name] = 63
+# Границы RAM (MEM_ENTRY / MEM_END / RAM_BASE / RAM_LIMIT: ячейки 60..63):
+for _pfx in ("RAM_BASE", "RAM_START", "RAM_B", "RAM_S", "MEM_ENTRY", "MEM_START", "MEM_BASE", "MEM_VEC_S", "PV14", "VEC30"):
+    for _d in ("", "$"):
+        for _suf in ("_LO", ".L", ".LO", "_L", "L"):
+            MSP_CELL_MAP[f"{_d}{_pfx}{_suf}"] = 60
+        for _suf in ("_HI", ".H", ".HI", "_H", "H"):
+            MSP_CELL_MAP[f"{_d}{_pfx}{_suf}"] = 61
+for _pfx in ("RAM_LIMIT", "RAM_END", "RAM_L", "RAM_E", "MEM_END", "MEM_LIMIT", "MEM_VEC_E", "PV15", "VEC31"):
+    for _d in ("", "$"):
+        for _suf in ("_LO", ".L", ".LO", "_L", "L"):
+            MSP_CELL_MAP[f"{_d}{_pfx}{_suf}"] = 62
+        for _suf in ("_HI", ".H", ".HI", "_H", "H"):
+            MSP_CELL_MAP[f"{_d}{_pfx}{_suf}"] = 63
 
 # 15 аппаратных регистров таймеров (ячейки 64..78):
 TIMER_CELL_DEFINITIONS = [
-    (64, ["T1_CNT_LO", "T1_CNTL", "T1_CNT.L", "T1_LO", "T1L"]),
-    (65, ["T1_CNT_HI", "T1_CNTH", "T1_CNT.H", "T1_HI", "T1H"]),
-    (66, ["T1_MATCH_LO", "T1_MATCHL", "T1_MATCH.L", "T1_CMP_LO", "T1_CMPL", "T1_CMP.L", "T1_RELOAD_LO"]),
-    (67, ["T1_MATCH_HI", "T1_MATCHH", "T1_MATCH.H", "T1_CMP_HI", "T1_CMPH", "T1_CMP.H", "T1_RELOAD_HI"]),
-    (68, ["T1_TIME_LO", "T1_TIMEL", "T1_TIME.L", "TIME_LO", "TIMEL"]),
-    (69, ["T1_TIME_HI", "T1_TIMEH", "T1_TIME.H", "TIME_HI", "TIMEH"]),
-    (70, ["T2_CNT_LO", "T2_CNTL", "T2_CNT.L", "T2_LO", "T2L"]),
-    (71, ["T2_CNT_HI", "T2_CNTH", "T2_CNT.H", "T2_HI", "T2H"]),
-    (72, ["T2_RELOAD_LO", "T2_RELOADL", "T2_RELOAD.L", "T2_RELL", "T2_MATCH_LO"]),
-    (73, ["T2_RELOAD_HI", "T2_RELOADH", "T2_RELOAD.H", "T2_RELH", "T2_MATCH_HI"]),
-    (74, ["T3_CNT_LO", "T3_CNTL", "T3_CNT.L", "T3_LO", "T3L"]),
-    (75, ["T3_CNT_HI", "T3_CNTH", "T3_CNT.H", "T3_HI", "T3H"]),
+    (64, ["T1_CNT_LO", "T1_CNTL", "T1_CNT.L", "T1_CNT.LO", "T1_CNT_L", "T1_LO", "T1L", "T1.L"]),
+    (65, ["T1_CNT_HI", "T1_CNTH", "T1_CNT.H", "T1_CNT.HI", "T1_CNT_H", "T1_HI", "T1H", "T1.H"]),
+    (66, ["T1_MATCH_LO", "T1_MATCHL", "T1_MATCH.L", "T1_MATCH.LO", "T1_CMP_LO", "T1_CMPL", "T1_CMP.L", "T1_RELOAD_LO", "T1_RELOAD.L"]),
+    (67, ["T1_MATCH_HI", "T1_MATCHH", "T1_MATCH.H", "T1_MATCH.HI", "T1_CMP_HI", "T1_CMPH", "T1_CMP.H", "T1_RELOAD_HI", "T1_RELOAD.H"]),
+    (68, ["T1_TIME_LO", "T1_TIMEL", "T1_TIME.L", "T1_TIME.LO", "TIME_LO", "TIMEL", "TIME.L"]),
+    (69, ["T1_TIME_HI", "T1_TIMEH", "T1_TIME.H", "T1_TIME.HI", "TIME_HI", "TIMEH", "TIME.H"]),
+    (70, ["T2_CNT_LO", "T2_CNTL", "T2_CNT.L", "T2_CNT.LO", "T2_LO", "T2L", "T2.L"]),
+    (71, ["T2_CNT_HI", "T2_CNTH", "T2_CNT.H", "T2_CNT.HI", "T2_HI", "T2H", "T2.H"]),
+    (72, ["T2_RELOAD_LO", "T2_RELOADL", "T2_RELOAD.L", "T2_RELOAD.LO", "T2_RELL", "T2_MATCH_LO", "T2_MATCH.L"]),
+    (73, ["T2_RELOAD_HI", "T2_RELOADH", "T2_RELOAD.H", "T2_RELOAD.HI", "T2_RELH", "T2_MATCH_HI", "T2_MATCH.H"]),
+    (74, ["T3_CNT_LO", "T3_CNTL", "T3_CNT.L", "T3_CNT.LO", "T3_LO", "T3L", "T3.L"]),
+    (75, ["T3_CNT_HI", "T3_CNTH", "T3_CNT.H", "T3_CNT.HI", "T3_HI", "T3H", "T3.H"]),
     (76, ["T4_CNT", "T4_CNT_LO", "T4_CNTL", "T4_LO", "T4L", "T4"]),
     (77, ["T4_RELOAD", "T4_RELOAD_LO", "T4_RELL", "T4_REL", "T4_MATCH"]),
     (78, ["TSR", "TIMER_CFG", "TIMER_SETTING", "TIMER_SETTINGS", "TIMER_CTRL", "TMR_CTRL"]),
@@ -203,12 +201,16 @@ for _k in range(15):
     for _spfx in (f"$SYS{_k}", f"SYS{_k}", f"$SR{_k}", f"SR{_k}", f"$RSV{_k}", f"RSV{_k}", f"$SYS_REG{_k}", f"SYS_REG{_k}", f"$SYSREG{_k}", f"SYSREG{_k}"):
         MSP_CELL_MAP[_spfx] = _cid
 
-# Составные 32-битные регистры (авторасширение в 2 инструкции при MSP.ld):
+# Составные 32-битные регистры (высокоуровневое авторасширение в 2 инструкции по 4 байта):
 MSP_PAIR_MAP: Dict[str, Tuple[int, int]] = {
     "$SP": (129, 130), "SP": (129, 130),
     "$SREG": (129, 130), "SREG": (129, 130),
     "$PTREG": (131, 132), "PTREG": (131, 132),
     "$PT": (131, 132), "PT": (131, 132),
+    "$FREG": (128, 133), "FREG": (128, 133),
+    "$FLAGS": (128, 133), "FLAGS": (128, 133),
+    "$STATUS": (128, 133), "STATUS": (128, 133),
+    "$SR": (128, 133), "SR": (128, 133),
 }
 
 # 32-битные составные регистры таймеров:
@@ -230,42 +232,46 @@ TIMER_PAIR_DEFINITIONS = [
 for _n, _pair in TIMER_PAIR_DEFINITIONS:
     MSP_PAIR_MAP[_n] = _pair
     MSP_PAIR_MAP[f"${_n}"] = _pair
+
 for _i in range(16):
     _pair = (2 * _i, 2 * _i + 1)
-    for _pfx in (f"$IR{_i}", f"IR{_i}", f"$IV{_i}", f"IV{_i}", f"$INT{_i}", f"INT{_i}", f"$INT_VEC{_i}", f"INT_VEC{_i}", f"$VEC{_i}", f"VEC{_i}"):
+    for _pfx in (
+        f"$IR{_i}", f"IR{_i}", f"$IV{_i}", f"IV{_i}", f"$INT{_i}", f"INT{_i}",
+        f"$INT_VEC{_i}", f"INT_VEC{_i}", f"$VEC{_i}", f"VEC{_i}",
+        f"$GIV_{_i}", f"GIV_{_i}", f"$GIV{_i}", f"GIV{_i}",
+    ):
         MSP_PAIR_MAP[_pfx] = _pair
 
 for _z in range(7):
     _s_pair = (32 + 4 * _z, 33 + 4 * _z)
     _e_pair = (34 + 4 * _z, 35 + 4 * _z)
-    for _zpfx in (f"$PZ{_z}", f"PZ{_z}", f"$PVZ{_z}", f"PVZ{_z}", f"$ZONE{_z}", f"ZONE{_z}"):
+    for _zpfx in (f"$PZ{_z}", f"PZ{_z}", f"$PVZ{_z}", f"PVZ{_z}", f"$PVZ_{_z}", f"PVZ_{_z}", f"$ZONE{_z}", f"ZONE{_z}"):
         MSP_PAIR_MAP[f"{_zpfx}_START"] = _s_pair
+        MSP_PAIR_MAP[f"{_zpfx}_ENTRY"] = _s_pair
         MSP_PAIR_MAP[f"{_zpfx}S"] = _s_pair
         MSP_PAIR_MAP[f"{_zpfx}_END"] = _e_pair
+        MSP_PAIR_MAP[f"{_zpfx}_LIMIT"] = _e_pair
         MSP_PAIR_MAP[f"{_zpfx}E"] = _e_pair
+    for _d in ("", "$"):
+        MSP_PAIR_MAP[f"{_d}PVZ_ENTRY_{_z}"] = _s_pair
+        MSP_PAIR_MAP[f"{_d}PVZ_START_{_z}"] = _s_pair
+        MSP_PAIR_MAP[f"{_d}PZV_VEC{_z}_S"] = _s_pair
+        MSP_PAIR_MAP[f"{_d}PVZ_END_{_z}"] = _e_pair
+        MSP_PAIR_MAP[f"{_d}PVZ_LIMIT_{_z}"] = _e_pair
+        MSP_PAIR_MAP[f"{_d}PZV_VEC{_z}_E"] = _e_pair
 
 for _p in range(14):
     _pair = (32 + 2 * _p, 32 + 2 * _p + 1)
     for _pfx in (f"$PV{_p}", f"PV{_p}", f"$PVZ_VEC{_p}", f"PVZ_VEC{_p}", f"$VEC{16+_p}", f"VEC{16+_p}"):
         MSP_PAIR_MAP[_pfx] = _pair
 
-MSP_PAIR_MAP["$RAM_BASE"] = (60, 61)
-MSP_PAIR_MAP["RAM_BASE"] = (60, 61)
-MSP_PAIR_MAP["$RAM_START"] = (60, 61)
-MSP_PAIR_MAP["RAM_START"] = (60, 61)
-MSP_PAIR_MAP["$RAM_B"] = (60, 61)
-MSP_PAIR_MAP["$RAM_S"] = (60, 61)
-MSP_PAIR_MAP["$PV14"] = (60, 61)
-MSP_PAIR_MAP["$VEC30"] = (60, 61)
+for _pfx in ("RAM_BASE", "RAM_START", "RAM_B", "RAM_S", "MEM_ENTRY", "MEM_START", "MEM_BASE", "MEM_VEC_S", "PV14", "VEC30"):
+    MSP_PAIR_MAP[_pfx] = (60, 61)
+    MSP_PAIR_MAP[f"${_pfx}"] = (60, 61)
 
-MSP_PAIR_MAP["$RAM_LIMIT"] = (62, 63)
-MSP_PAIR_MAP["RAM_LIMIT"] = (62, 63)
-MSP_PAIR_MAP["$RAM_END"] = (62, 63)
-MSP_PAIR_MAP["RAM_END"] = (62, 63)
-MSP_PAIR_MAP["$RAM_L"] = (62, 63)
-MSP_PAIR_MAP["$RAM_E"] = (62, 63)
-MSP_PAIR_MAP["$PV15"] = (62, 63)
-MSP_PAIR_MAP["$VEC31"] = (62, 63)
+for _pfx in ("RAM_LIMIT", "RAM_END", "RAM_L", "RAM_E", "MEM_END", "MEM_LIMIT", "MEM_VEC_E", "PV15", "VEC31"):
+    MSP_PAIR_MAP[_pfx] = (62, 63)
+    MSP_PAIR_MAP[f"${_pfx}"] = (62, 63)
 
 # Обратная таблица для дизассемблера (чистые имена без знака $):
 SYS_CELL_NAMES: Dict[int, str] = {
@@ -286,11 +292,12 @@ SYS_CELL_NAMES: Dict[int, str] = {
     77: "t4_reload",
     78: "tsr",
     # Системные регистры управления и вказівники:
-    128: "freg",
+    128: "freg_lo",
     129: "sp_lo",
     130: "sp_hi",
     131: "ptreg_lo",
     132: "ptreg_hi",
+    133: "freg_hi",
     60: "ram_base_lo",
     61: "ram_base_hi",
     62: "ram_limit_lo",
@@ -467,7 +474,7 @@ class LimAssembler:
     """Двухпроходный компилятор ассемблера LIM M2."""
 
     def __init__(self, base_address: int = 0x0000):
-        self.base_address = base_address & 0xFFFFFF
+        self.base_address = base_address & 0xFFFFFFFF
         self.labels: Dict[str, int] = {}
         self.constants: Dict[str, int] = {}
         self.source_map: Dict[int, str] = {}
@@ -519,6 +526,27 @@ class LimAssembler:
         base_org = getattr(self, "current_org", self.base_address)
         # $$ — базовый адрес текущей секции / программы
         s = re.sub(r"\$\$", str(base_org), s)
+
+        # Поддержка суффиксов к текущему адресу: $.l, $.h, $.0, $.1, $.2, $.3, $.ll, $.lh, $.hl, $.hh
+        def replace_dollar_suffix(m: re.Match) -> str:
+            suf = m.group(1).upper()
+            val = current_pc
+            if suf in ("L", "LO"):
+                return str(val & 0xFFFF)
+            elif suf in ("H", "HI"):
+                return str((val >> 16) & 0xFFFF)
+            elif suf in ("0", "B0", "LL"):
+                return str(val & 0xFF)
+            elif suf in ("1", "B1", "LH"):
+                return str((val >> 8) & 0xFF)
+            elif suf in ("2", "B2", "HL"):
+                return str((val >> 16) & 0xFF)
+            elif suf in ("3", "B3", "HH"):
+                return str((val >> 24) & 0xFF)
+            return str(val)
+
+        s = re.sub(r"\$\.([0-3]|b[0-3]|ll|lh|hl|hh|lo|hi|[lh])\b", replace_dollar_suffix, s, flags=re.IGNORECASE)
+
         # $ — текущий счетчик команд (адрес текущей строки/инструкции)
         # Не заменяем, если это регистр $0..$7 или специальный $ptreg/$freg
         s = re.sub(r"\$(?![0-9A-Za-z_])", str(current_pc), s)
@@ -527,22 +555,53 @@ class LimAssembler:
         # Номер строки исходника
         s = re.sub(r"\b__LINE__\b", str(line_no or 0), s)
 
-        # Заменяем метки и константы
+        # Заменяем метки и константы (с поддержкой суффиксов .l, .h, .0, .1, .2, .3, .ll, .lh, .hl, .hh)
         def replace_token(match: re.Match) -> str:
             tok = match.group(0)
             up = tok.upper()
             if up.startswith("0X") or up.startswith("0B") or up.startswith("0O") or tok.isdigit():
                 return str(int(tok, 0))
-            if up in self.constants:
-                return str(self.constants[up])
-            if up in self.labels:
-                return str(self.labels[up])
-            if pass_num == 1:
+
+            suffix = None
+            base_name = up
+            if "." in up:
+                parts = up.split(".", 1)
+                base_name = parts[0]
+                suffix = parts[1]
+
+            val = None
+            if base_name in self.constants:
+                val = self.constants[base_name]
+            elif base_name in self.labels:
+                val = self.labels[base_name]
+            elif pass_num == 1:
                 return "0"
-            raise AssemblerError(f"Неизвестная метка или константа '{tok}'", line_no, line_text)
+            else:
+                raise AssemblerError(f"Неизвестная метка или константа '{tok}'", line_no, line_text)
+
+            if suffix is not None:
+                if suffix in ("L", "LO"):
+                    val = val & 0xFFFF
+                elif suffix in ("H", "HI"):
+                    val = (val >> 16) & 0xFFFF
+                elif suffix in ("0", "B0", "LL"):
+                    val = val & 0xFF
+                elif suffix in ("1", "B1", "LH"):
+                    val = (val >> 8) & 0xFF
+                elif suffix in ("2", "B2", "HL"):
+                    val = (val >> 16) & 0xFF
+                elif suffix in ("3", "B3", "HH"):
+                    val = (val >> 24) & 0xFF
+                else:
+                    raise AssemblerError(f"Неизвестный суффикс '.{suffix}' для метки '{base_name}'", line_no, line_text)
+
+            return str(val)
 
         # Поддержка простых арифметических выражений (+, -, *, //, <<, >>, |, &, ^)
-        token_pattern = re.compile(r"\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d+|[A-Za-z_][A-Za-z0-9_]*)\b")
+        token_pattern = re.compile(
+            r"\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\d+|[A-Za-z_][A-Za-z0-9_]*(?:\.(?:[0-3]|b[0-3]|ll|lh|hl|hh|lo|hi|[lh]))?)\b",
+            re.IGNORECASE,
+        )
         evaluated = token_pattern.sub(replace_token, s)
         if not re.match(r"^[\d\s\+\-\*\/\%\(\)\<\>\&\|\^\~]+$", evaluated):
             if pass_num == 1:
@@ -621,7 +680,7 @@ class LimAssembler:
                 size_sfx = "D"
             elif base == "MSP" and p in (
                 "LD", "LOAD", "LDR", "LDR7", "R7LD", "STR", "STR7", "R7ST", "ST", "STOR7",
-                "AND", "OR", "XOR", "XNOR", "ONB", "OFFB", "ADD", "SUB"
+                "AND", "OR", "XOR", "ONB", "OFFB"
             ):
                 if p in ("LOAD", "LD"):
                     sub_op = "LD"
@@ -629,8 +688,6 @@ class LimAssembler:
                     sub_op = "LDR"
                 elif p in ("STR", "STR7", "R7ST", "ST", "STOR7"):
                     sub_op = "STR"
-                elif p == "XNOR":
-                    sub_op = "XNOR"
                 else:
                     sub_op = p
             elif base == "JCR" and p in JCR_COND_MAP:
@@ -677,7 +734,9 @@ class LimAssembler:
             elif len(operands) == 2:
                 rd = parse_gpr(operands[0], line_no, line_text)
                 count = self._eval_expr(operands[1], current_pc, pass_num, line_no, line_text)
-                return bytes([((op << 3) | rd) & 0xFF]) * max(1, count)
+                if pass_num == 2 and count < 0:
+                    raise AssemblerError(f"Количество сдвигов для '{base}' не может быть отрицательным: {count}", line_no, line_text)
+                return bytes([((op << 3) | rd) & 0xFF]) * max(0, count)
             else:
                 raise AssemblerError(f"Инструкция '{base}' требует 1 регистр (например, {base} $0)", line_no, line_text)
 
@@ -905,14 +964,12 @@ class LimAssembler:
             b0 = ((10 << 3) | cfg) & 0xFF
             return bytes([b0, target & 0xFF, (target >> 8) & 0xFF, (target >> 16) & 0xFF, (target >> 24) & 0xFF])
 
-        # Вариант 3: 1 операнд без спецификатора (например, JCR target — безусловный или cfg=0) (5 байт)
-        if len(operands) == 1:
-            cfg = 0
-            target = self._eval_expr(operands[0], current_pc, pass_num, line_no, line_text) & 0xFFFFFFFF
-            b0 = ((10 << 3) | cfg) & 0xFF
-            return bytes([b0, target & 0xFF, (target >> 8) & 0xFF, (target >> 16) & 0xFF, (target >> 24) & 0xFF])
-
-        raise AssemblerError(f"Недопустимый формат инструкции JCR: {operands}", line_no, line_text)
+        raise AssemblerError(
+            f"Недопустимый формат инструкции JCR: {operands}. "
+            f"Ожидалось 'JCR <cond>, target', 'JCR.<cond> target' или 'JCR $r1 <cond> $r2, target'",
+            line_no,
+            line_text,
+        )
 
     def _match_fused_jcr(self, operands: List[str]) -> Optional[Tuple[str, str, str, str]]:
         """
@@ -1149,21 +1206,22 @@ class LimAssembler:
         first_tok = operands[0].strip()
         rest = operands[1:]
 
-        # Распознавание альтернативного синтаксиса обмена с R7:
-        # MSP.ld 7, <cell> / MSP.ld $7, <cell> -> str (чтение системной ячейки в R7)
-        if sub_op == "LD" and first_tok.upper() in ("$7", "7", "R7", "$R7") and rest:
+        # Распознавание альтернативного синтаксиса обмена с R7 (строго $7 / R7 / $R7, чтобы не конфликтовать с числом 7 и REG_ID=7):
+        # MSP.ld $7, <cell> / MSP.ld R7, <cell> -> str (чтение системной ячейки в R7)
+        r7_tokens = ("$7", "R7", "$R7")
+        if sub_op == "LD" and first_tok.upper() in r7_tokens and rest:
             sub_op = "STR"
             first_tok = rest[0].strip()
             rest = rest[1:]
-        # MSP.ld <cell>, 7 / MSP.ld <cell>, $7 -> ldr (запись в системную ячейку из R7)
-        elif sub_op == "LD" and rest and rest[0].strip().upper() in ("$7", "7", "R7", "$R7"):
+        # MSP.ld <cell>, $7 / MSP.ld <cell>, R7 -> ldr (запись в системную ячейку из R7)
+        elif sub_op == "LD" and rest and rest[0].strip().upper() in r7_tokens:
             sub_op = "LDR"
             rest = rest[1:]
         elif sub_op in ("LDR", "STR", "LDR7", "STR7") and rest:
-            # Очищаем второй аргумент, если передан явный R7 или 7 (например: MSP.ldr freg, R7)
-            if rest[0].strip().upper() in ("$7", "7", "R7", "$R7"):
+            # Очищаем второй аргумент, если передан явный R7 / $7 (например: MSP.ldr freg.l, R7)
+            if rest[0].strip().upper() in r7_tokens:
                 rest = rest[1:]
-            elif first_tok.upper() in ("$7", "7", "R7", "$R7"):
+            elif first_tok.upper() in r7_tokens:
                 first_tok = rest[0].strip()
                 rest = rest[1:]
 
@@ -1180,13 +1238,19 @@ class LimAssembler:
         # 2-байтовые инструкции: ldr (001) и str (010) (поддерживаются также ldr7 и str7)
         if sub_op in ("LDR", "STR", "LDR7", "STR7"):
             if target_kind == "PAIR":
-                raise AssemblerError(
-                    f"Операция {sub_op.lower()} работает с 16-битными ячейками (регистр R7 — 16 бит). "
-                    f"Укажите _lo или _hi для '{first_tok}'",
-                    line_no,
-                    line_text,
-                )
-            cell_id = target_val
+                lo_id, _hi_id = target_val
+                # Для совместимости: MSP.ldr/str freg (или явный .w) адресует младшую 16-битную ячейку (freg.l = 128)
+                if size_sfx == "W" or (target_val == (128, 133) and size_sfx != "D"):
+                    cell_id = lo_id
+                else:
+                    raise AssemblerError(
+                        f"Операция {sub_op.lower()} работает с 16-битными ячейками (регистр R7 — 16 бит). "
+                        f"Укажите .l/.h (или _lo/_hi) для '{first_tok}'",
+                        line_no,
+                        line_text,
+                    )
+            else:
+                cell_id = target_val
             op3 = 0b001 if sub_op in ("LDR", "LDR7") else 0b010
             b0 = ((op_msp << 3) | op3) & 0xFF
             b1 = cell_id & 0xFF
@@ -1212,25 +1276,35 @@ class LimAssembler:
             raise AssemblerError(f"Неподдерживаемая операция MSP.{sub_op.lower()}", line_no, line_text)
 
         op3 = op_map[sub_op]
+        b0 = ((op_msp << 3) | op3) & 0xFF
 
         # Для составного 32-битного регистра (PAIR):
         if target_kind == "PAIR":
-            if sub_op != "LD":
-                raise AssemblerError(
-                    f"Для логических операций MSP.{sub_op.lower()} укажите конкретную 16-битную ячейку (_lo или _hi)",
-                    line_no,
-                    line_text,
-                )
             lo_id, hi_id = target_val
             val32 = self._eval_expr(val_str, current_pc, pass_num, line_no, line_text) & 0xFFFFFFFF
-            inst_lo = bytes([((op_msp << 3) | 0b000) & 0xFF, lo_id & 0xFF, val32 & 0xFF, (val32 >> 8) & 0xFF])
-            inst_hi = bytes([((op_msp << 3) | 0b000) & 0xFF, hi_id & 0xFF, (val32 >> 16) & 0xFF, (val32 >> 24) & 0xFF])
+
+            # Явный пословный режим (.w) или 16-битная битовая маска для freg (совместимость с MSP.or freg, 0x0200):
+            if size_sfx == "W" or (
+                target_val == (128, 133) and sub_op != "LD" and size_sfx != "D" and val32 <= 0xFFFF
+            ):
+                val16 = val32 & 0xFFFF
+                return bytes([b0, lo_id & 0xFF, val16 & 0xFF, (val16 >> 8) & 0xFF])
+
+            # 32-битный высокоуровневый режим (авторасширение в 2 последовательные 4-байтные инструкции):
+            inst_lo = bytes([b0, lo_id & 0xFF, val32 & 0xFF, (val32 >> 8) & 0xFF])
+            inst_hi = bytes([b0, hi_id & 0xFF, (val32 >> 16) & 0xFF, (val32 >> 24) & 0xFF])
             return inst_lo + inst_hi
 
-        # Одиночная 16-битная ячейка (CELL): 4 байта
+        # Одиночная 16-битная ячейка (CELL): 4 байта (пословный нативный режим)
+        if size_sfx == "D":
+            raise AssemblerError(
+                f"Суффикс .d (32 бита) применим только к 32-битным составным регистрам, "
+                f"а '{first_tok}' является 16-битной ячейкой (REG_ID={target_val})",
+                line_no,
+                line_text,
+            )
         cell_id = target_val
         val16 = self._eval_expr(val_str, current_pc, pass_num, line_no, line_text) & 0xFFFF
-        b0 = ((op_msp << 3) | op3) & 0xFF
         b1 = cell_id & 0xFF
         return bytes([b0, b1, val16 & 0xFF, (val16 >> 8) & 0xFF])
 
@@ -1292,7 +1366,7 @@ class LimAssembler:
         Возвращает кортеж (bytecode: bytes, source_map: Dict[int, str]).
         """
         if base_address is not None:
-            self.base_address = base_address & 0xFFFFFF
+            self.base_address = base_address & 0xFFFFFFFF
 
         self.labels.clear()
         self.constants.clear()
@@ -1364,10 +1438,28 @@ class LimAssembler:
 
                 up_mnem = mnemonic_tok.upper()
 
-                # 4. Директива .org
+                # 4. Директива .org (логический сдвиг счетчика адреса/Origin для расчета меток, без заполнения нулями)
                 if up_mnem in (".ORG", "ORG"):
                     new_pc = self._eval_expr(ops_raw, pc, pass_num, line_no, raw_line)
-                    pc = new_pc & 0xFFFFFF
+                    pc = new_pc & 0xFFFFFFFF
+                    self.current_org = pc
+                    continue
+
+                # 4.1. Директива .puton (физическое позиционирование в бинарнике с заполнением нулями)
+                if up_mnem in (".PUTON", "PUTON"):
+                    target = self._eval_expr(ops_raw, pc, pass_num, line_no, raw_line) & 0xFFFFFFFF
+                    if target < pc:
+                        raise AssemblerError(
+                            f"Директива {up_mnem} пытается сместиться назад (текущий адрес 0x{pc:X}, целевой 0x{target:X})",
+                            line_no,
+                            raw_line,
+                        )
+                    pad_len = target - pc
+                    if pad_len > 0:
+                        pad_bytes = bytes(pad_len)
+                        if pass_num == 2:
+                            output_segments.append((pc, pad_bytes, f"; {clean}"))
+                        pc += pad_len
                     self.current_org = pc
                     continue
 
@@ -1398,18 +1490,13 @@ class LimAssembler:
                 output_segments.append((pc, inst_bytes, clean))
                 pc += len(inst_bytes)
 
-        # Собираем итоговый образ памяти от base_address до максимального адреса
+        # Собираем итоговый образ байтов последовательно (без гигантских пустых дыр памяти)
         if not output_segments:
             return b"", {}
 
-        min_addr = min(seg[0] for seg in output_segments)
-        start_addr = min(self.base_address, min_addr)
-        max_addr = max(seg[0] + len(seg[1]) for seg in output_segments)
-        image = bytearray(max_addr - start_addr)
-
+        image = bytearray()
         for seg_addr, seg_bytes, seg_src in output_segments:
-            offset = seg_addr - start_addr
-            image[offset : offset + len(seg_bytes)] = seg_bytes
+            image.extend(seg_bytes)
             self.source_map[seg_addr] = seg_src
 
         return bytes(image), dict(self.source_map)
@@ -1524,6 +1611,10 @@ def disassemble_one(read8_fn, addr: int) -> Tuple[str, int, List[int]]:
                 return f"{name} [$ptreg]", 1, [b0]
             elif op == 29:
                 return "CALL [$ptreg]", 1, [b0]
+
+    # 3a. Зарезервированный режим LRM mode=3 (ILLEGAL_OP -> Vector 2, 1 байт)
+    if op == 6 and (cfg & 0b11) == 3:
+        return f"ILLEGAL_OP (LRM mode=3, 0x{b0:02X})", 1, [b0]
 
     # Для остальных инструкций считываем второй байт b1
     b1 = read8_fn(addr + 1) & 0xFF

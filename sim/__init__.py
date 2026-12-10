@@ -6,13 +6,21 @@ try:
     from .devices import TextScreen, Display256, Display16M, PixelScreen, UART, Display8bppDevice, Display24bppDevice, PixelMonitorDevice
     from .core import BaseCPU, ParseResult, parse_bits, RegisterBank
     from .ui import render_full_simulator_screen, render_pins_panel, run_sim, UIConfig
-    from .gui import SimulatorGUI, launch_simulator_gui
+    try:
+        from .gui import SimulatorGUI, launch_simulator_gui
+    except (ImportError, ModuleNotFoundError):
+        SimulatorGUI = None
+        launch_simulator_gui = None
 except (ImportError, ValueError):
     from bus import MemoryBus, Pin, PinBank, BaseDevice, RAMDevice, ROMDevice, TextScreenDevice, UARTDevice, TimerDevice
     from devices import TextScreen, Display256, Display16M, PixelScreen, UART, Display8bppDevice, Display24bppDevice, PixelMonitorDevice
     from core import BaseCPU, ParseResult, parse_bits, RegisterBank
     from ui import render_full_simulator_screen, render_pins_panel, run_sim, UIConfig
-    from gui import SimulatorGUI, launch_simulator_gui
+    try:
+        from gui import SimulatorGUI, launch_simulator_gui
+    except (ImportError, ModuleNotFoundError):
+        SimulatorGUI = None
+        launch_simulator_gui = None
 
 __all__ = [
     "MemoryBus",
